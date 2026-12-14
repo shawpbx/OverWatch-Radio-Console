@@ -421,18 +421,18 @@ export async function applyGitHubUpdate(): Promise<GitHubUpdateApplyResult> {
       writeLocalCommitMarker(cwd, updatedCommit);
     }
 
-    // Always include devDependencies (tailwindcss, esbuild, tsx) even when systemd sets NODE_ENV=production
+    // Always include dev & optional dependencies (tsx, tailwindcss, @esbuild/linux-*) even under NODE_ENV=production
     const npmBuildEnv = { NODE_ENV: 'development', npm_config_production: 'false' };
     const npmInstallRes = await runFixed(
       'npm',
-      ['install', '--include=dev', '--no-audit', '--no-fund'],
+      ['install', '--include=dev', '--include=optional', '--no-audit', '--no-fund'],
       cwd,
       180000,
       npmBuildEnv
     );
     steps.push({
       id: 'npm-install',
-      command: 'npm install --include=dev --no-audit --no-fund',
+      command: 'npm install --include=dev --include=optional --no-audit --no-fund',
       status: npmInstallRes.ok ? 'ok' : 'error',
       output: npmInstallRes.output,
       durationMs: npmInstallRes.durationMs,
@@ -445,6 +445,71 @@ export async function applyGitHubUpdate(): Promise<GitHubUpdateApplyResult> {
         updatedCommit,
         restartingService: false,
         summary: 'npm install failed while applying update.',
+        steps,
+        completedAt: new Date().toISOString(),
+      };
+    }
+
+    // Smoke-test tsx/esbuild native binary (catches missing @esbuild/linux-x64 or linux-arm64)
+    const tsxBin = path.join(cwd, 'node_modules', '.bin', 'tsx');
+    let tsxSmoke = fs.existsSync(tsxBin)
+      ? await runFixed(tsxBin, ['-e', 'process.exit(0)'], cwd, 15000, npmBuildEnv)
+      : { ok: false, stdout: '', stderr: '', output: 'tsx binary missing', durationMs: 0 };
+
+    if (!tsxSmoke.ok) {
+      // Self-heal corrupted/stale node_modules optional platform binaries
+      try {
+        fs.rmSync(path.join(cwd, 'node_modules'), { recursive: true, force: true });
+        fs.rmSync(path.join(cwd, 'package-lock.json'), { force: true });
+      } catch {
+        // continue
+      }
+      const cleanInstallRes = await runFixed(
+        'npm',
+        ['install', '--include=dev', '--include=optional', '--no-audit', '--no-fund'],
+        cwd,
+        240000,
+        npmBuildEnv
+      );
+      steps.push({
+        id: 'npm-clean-reinstall',
+        command: 'Clean node_modules reinstall (--include=dev --include=optional)',
+        status: cleanInstallRes.ok ? 'ok' : 'error',
+        output: cleanInstallRes.output,
+        durationMs: cleanInstallRes.durationMs,
+      });
+      if (!cleanInstallRes.ok) {
+        return {
+          ok: false,
+          installMode,
+          previousCommit,
+          updatedCommit,
+          restartingService: false,
+          summary: 'Clean npm reinstall failed while repairing platform binaries.',
+          steps,
+          completedAt: new Date().toISOString(),
+        };
+      }
+      tsxSmoke = fs.existsSync(tsxBin)
+        ? await runFixed(tsxBin, ['-e', 'process.exit(0)'], cwd, 15000, npmBuildEnv)
+        : { ok: false, stdout: '', stderr: '', output: 'tsx binary missing after clean install', durationMs: 0 };
+    }
+
+    steps.push({
+      id: 'tsx-verify',
+      command: 'Verify tsx & @esbuild platform runtime binary',
+      status: tsxSmoke.ok ? 'ok' : 'error',
+      output: tsxSmoke.ok ? 'tsx runtime verified OK.' : tsxSmoke.output,
+      durationMs: tsxSmoke.durationMs,
+    });
+    if (!tsxSmoke.ok) {
+      return {
+        ok: false,
+        installMode,
+        previousCommit,
+        updatedCommit,
+        restartingService: false,
+        summary: 'Update aborted before restart because tsx/esbuild runtime verification failed.',
         steps,
         completedAt: new Date().toISOString(),
       };
@@ -466,20 +531,6 @@ export async function applyGitHubUpdate(): Promise<GitHubUpdateApplyResult> {
         updatedCommit,
         restartingService: false,
         summary: 'Frontend production build failed.',
-        steps,
-        completedAt: new Date().toISOString(),
-      };
-    }
-
-    const tsxBin = path.join(cwd, 'node_modules', '.bin', 'tsx');
-    if (!fs.existsSync(tsxBin)) {
-      return {
-        ok: false,
-        installMode,
-        previousCommit,
-        updatedCommit,
-        restartingService: false,
-        summary: 'Update aborted before restart because node_modules/.bin/tsx was missing after npm install.',
         steps,
         completedAt: new Date().toISOString(),
       };

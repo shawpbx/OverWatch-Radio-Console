@@ -367,10 +367,17 @@ EOF
 
   log_info "Installing Node.js dependencies and building production WebUI..."
   if [[ -f "${app_dir}/package-lock.json" ]]; then
-    su -s /bin/bash "${SERVICE_USER}" -c "cd '${app_dir}' && NODE_ENV=development npm ci --include=dev --no-audit --no-fund"
+    su -s /bin/bash "${SERVICE_USER}" -c "cd '${app_dir}' && NODE_ENV=development npm ci --include=dev --include=optional --no-audit --no-fund"
   else
-    su -s /bin/bash "${SERVICE_USER}" -c "cd '${app_dir}' && NODE_ENV=development npm install --include=dev --no-audit --no-fund"
+    su -s /bin/bash "${SERVICE_USER}" -c "cd '${app_dir}' && NODE_ENV=development npm install --include=dev --include=optional --no-audit --no-fund"
   fi
+
+  # Verify tsx/esbuild native binary (repairs stale node_modules missing @esbuild/linux-*)
+  if ! su -s /bin/bash "${SERVICE_USER}" -c "cd '${app_dir}' && ./node_modules/.bin/tsx -e 'process.exit(0)'" >/dev/null 2>&1; then
+    log_warn "Detected missing platform runtime binary (@esbuild/linux-*); performing clean npm reinstall..."
+    su -s /bin/bash "${SERVICE_USER}" -c "cd '${app_dir}' && rm -rf node_modules package-lock.json && NODE_ENV=development npm install --include=dev --include=optional --no-audit --no-fund"
+  fi
+
   su -s /bin/bash "${SERVICE_USER}" -c "cd '${app_dir}' && NODE_ENV=development npm run build"
 
   log_ok "Production build complete."
