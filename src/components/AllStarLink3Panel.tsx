@@ -1,33 +1,95 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Copy,
   Download,
   FileCode2,
   Link2,
+  Loader2,
+  Plus,
   RefreshCw,
   Save,
+  ShieldCheck,
   Terminal,
+  Trash2,
   Unlink,
+  Usb,
   XCircle,
 } from 'lucide-react';
 import { apiRequest } from '../api';
 import type { AudioTarget, ManagedInstance, PortLease } from '../types';
 
-interface Asl3Config {
+type Asl3ChannelDriver = 'USRP' | 'DAHDI/pseudo' | 'SimpleUSB';
+type SimpleUsbPresetId = 'cm108' | 'shari' | 'allscan-uci' | 'custom';
+
+interface SimpleUsbSettings {
+  preset: SimpleUsbPresetId;
+  devstr: string;
+  carrierfrom: 'usbinvert' | 'usb' | 'no' | 'vox';
+  ctcssfrom: 'no' | 'usb' | 'usbinvert';
+  invertptt: 0 | 1;
+  rxboost: 0 | 1;
+  plfilter: 0 | 1;
+  deemphasis: 0 | 1;
+  preemphasis: 0 | 1;
+  rxmixerset: number;
+  txmixaset: number;
+  txmixbset: number;
+}
+
+interface SimpleUsbPresetDef extends Omit<SimpleUsbSettings, 'preset' | 'devstr'> {
+  label: string;
+  notes: string;
+}
+
+interface Asl3NodeEntry {
   nodeNumber: string;
-  channelDriver: 'SimpleUSB' | 'USRP' | 'Pseudo';
+  nodeType: 'private' | 'public';
+  label: string;
+  channelDriver: Asl3ChannelDriver;
   duplexMode: 0 | 1 | 2 | 3 | 4;
   telemetryMode: 'full' | 'timed' | 'minimal';
   allowConnections: boolean;
+  startupMacro: string;
+  usrpPort: number | null;
+  simpleUsb: SimpleUsbSettings;
+  registrationVerified?: boolean;
+  registrationSummary?: string;
+}
+
+interface Asl3PluginConfig {
+  activeNodeNumber: string;
   nodelistRefreshMinutes: number;
-  usrpBridgeEnabled: boolean;
+  nodes: Asl3NodeEntry[];
 }
 
 interface Asl3LinkedNode {
   nodeNumber: string;
   mode: 'transceive' | 'monitor';
   connectedAt: string;
+}
+
+interface UsbAudioDeviceInfo {
+  devstr: string;
+  vendorId: string;
+  productId: string;
+  vidPid: string;
+  manufacturer: string;
+  product: string;
+  chipHint: string;
+  isCm108Compatible: boolean;
+}
+
+interface NodeValidationResult {
+  nodeNumber: string;
+  valid: boolean;
+  nodeType: 'private' | 'public' | 'invalid';
+  registerServerReachable: boolean;
+  registeredOnServer: boolean;
+  iaxPort: number | null;
+  resolvedIps: string[];
+  statsFound: boolean;
+  detail: string;
 }
 
 interface Asl3HostPreflight {
@@ -71,48 +133,154 @@ interface Asl3InstallRun {
 
 interface Asl3StatusPayload {
   pluginId: string;
-  config: Asl3Config;
+  pluginConfig: Asl3PluginConfig;
+  presets: Record<'cm108' | 'shari' | 'allscan-uci', SimpleUsbPresetDef>;
   linkedNodes: Asl3LinkedNode[];
   leases: PortLease[];
   instances: ManagedInstance[];
   targets: AudioTarget[];
   preflight: Asl3HostPreflight;
+  usbScan: {
+    devices: UsbAudioDeviceInfo[];
+    scannedAt: string;
+    source: string;
+  };
   lastInstallRun: Asl3InstallRun | null;
   configs: {
     rptConf: string;
     iaxConf: string;
+    simpleUsbConf: string;
   };
 }
 
-type Asl3Tab = 'installer' | 'links' | 'config' | 'files';
+type Asl3Tab = 'config' | 'installer' | 'links' | 'files';
+
+function makeBlankSimpleUsb(presetDef: SimpleUsbPresetDef, preset: SimpleUsbPresetId = 'cm108'): SimpleUsbSettings {
+  return {
+    preset,
+    devstr: '',
+    carrierfrom: presetDef.carrierfrom,
+    ctcssfrom: presetDef.ctcssfrom,
+    invertptt: presetDef.invertptt,
+    rxboost: presetDef.rxboost,
+    plfilter: presetDef.plfilter,
+    deemphasis: presetDef.deemphasis,
+    preemphasis: presetDef.preemphasis,
+    rxmixerset: presetDef.rxmixerset,
+    txmixaset: presetDef.txmixaset,
+    txmixbset: presetDef.txmixbset,
+  };
+}
 
 export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }> = ({
   onRefreshCore,
 }) => {
-  const [tab, setTab] = useState<Asl3Tab>('installer');
+  const [tab, setTab] = useState<Asl3Tab>('config');
   const [data, setData] = useState<Asl3StatusPayload | null>(null);
-  const [form, setForm] = useState<Asl3Config | null>(null);
+
+  // Multi-node editor state
+  const [isAddingNode, setIsAddingNode] = useState(false);
+  const [draft, setDraft] = useState<Asl3NodeEntry | null>(null);
+  const [nodelistInterval, setNodelistInterval] = useState('30');
+  const [validation, setValidation] = useState<NodeValidationResult | null>(null);
+  const [validatingNode, setValidatingNode] = useState(false);
+  const lastValidatedRef = useRef<string>('');
+
+  // Links & DTMF state
+  const [selectedLocalNode, setSelectedLocalNode] = useState('');
   const [targetNode, setTargetNode] = useState('');
   const [linkMode, setLinkMode] = useState<'transceive' | 'monitor'>('transceive');
   const [dtmfInput, setDtmfInput] = useState('');
+
+  // UI feedback
   const [busy, setBusy] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const loadStatus = async () => {
+  const loadStatus = useCallback(async (selectNode?: string) => {
     try {
       const payload = await apiRequest<Asl3StatusPayload>('/api/plugins/allstarlink3/status');
       setData(payload);
-      setForm(payload.config);
+      setNodelistInterval(String(payload.pluginConfig.nodelistRefreshMinutes));
+      const targetNum = selectNode || payload.pluginConfig.activeNodeNumber;
+      const found =
+        payload.pluginConfig.nodes.find((n) => n.nodeNumber === targetNum) ||
+        payload.pluginConfig.nodes[0];
+      if (found) {
+        setDraft({ ...found, simpleUsb: { ...found.simpleUsb } });
+        setSelectedLocalNode(found.nodeNumber);
+        setIsAddingNode(false);
+        lastValidatedRef.current = found.nodeNumber;
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load AllStarLink 3 status.');
     }
-  };
+  }, []);
 
   useEffect(() => {
     void loadStatus();
+  }, [loadStatus]);
+
+  const validateNodeNumber = useCallback(async (rawNode: string) => {
+    const clean = rawNode.trim();
+    if (!/^\d{4,7}$/.test(clean)) {
+      setValidation({
+        nodeNumber: clean,
+        valid: false,
+        nodeType: 'invalid',
+        registerServerReachable: false,
+        registeredOnServer: false,
+        iaxPort: null,
+        resolvedIps: [],
+        statsFound: false,
+        detail: 'Node number must be 1001–1999 (Private) or 2000+ (Public).',
+      });
+      return;
+    }
+
+    lastValidatedRef.current = clean;
+    setValidatingNode(true);
+    try {
+      const res = await apiRequest<NodeValidationResult>(
+        `/api/plugins/allstarlink3/validate-node?node=${encodeURIComponent(clean)}`
+      );
+      setValidation(res);
+      setDraft((prev) =>
+        prev
+          ? {
+              ...prev,
+              nodeType: res.nodeType === 'private' ? 'private' : 'public',
+            }
+          : prev
+      );
+    } catch (err) {
+      setValidation({
+        nodeNumber: clean,
+        valid: false,
+        nodeType: 'invalid',
+        registerServerReachable: false,
+        registeredOnServer: false,
+        iaxPort: null,
+        resolvedIps: [],
+        statsFound: false,
+        detail: err instanceof Error ? err.message : 'Node validation failed.',
+      });
+    } finally {
+      setValidatingNode(false);
+    }
   }, []);
+
+  // Automatic range & register.allstarlink.org validation when node number changes
+  useEffect(() => {
+    if (!draft) return;
+    const clean = draft.nodeNumber.trim();
+    if (clean.length < 4 || clean === lastValidatedRef.current) return;
+    const timer = setTimeout(() => {
+      void validateNodeNumber(clean);
+    }, 550);
+    return () => clearTimeout(timer);
+  }, [draft?.nodeNumber, validateNodeNumber]);
 
   const copyText = async (key: string, text: string) => {
     try {
@@ -121,6 +289,149 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
       setTimeout(() => setCopiedKey(null), 1800);
     } catch {
       setError('Clipboard write failed in this browser context.');
+    }
+  };
+
+  const handleStartAddNode = () => {
+    if (!data) return;
+    setError(null);
+    setNotice(null);
+    setValidation(null);
+    lastValidatedRef.current = '';
+    setIsAddingNode(true);
+    setDraft({
+      nodeNumber: '',
+      nodeType: 'public',
+      label: '',
+      channelDriver: 'SimpleUSB',
+      duplexMode: 1,
+      telemetryMode: 'timed',
+      allowConnections: true,
+      startupMacro: '',
+      usrpPort: null,
+      simpleUsb: makeBlankSimpleUsb(data.presets.cm108, 'cm108'),
+    });
+  };
+
+  const handleSelectExistingNode = (node: Asl3NodeEntry) => {
+    setError(null);
+    setNotice(null);
+    setIsAddingNode(false);
+    setDraft({ ...node, simpleUsb: { ...node.simpleUsb } });
+    setSelectedLocalNode(node.nodeNumber);
+    lastValidatedRef.current = node.nodeNumber;
+    setValidation(
+      node.registrationSummary
+        ? {
+            nodeNumber: node.nodeNumber,
+            valid: true,
+            nodeType: node.nodeType,
+            registerServerReachable: node.nodeType === 'public',
+            registeredOnServer: Boolean(node.registrationVerified),
+            iaxPort: null,
+            resolvedIps: [],
+            statsFound: Boolean(node.registrationVerified),
+            detail: node.registrationSummary,
+          }
+        : null
+    );
+  };
+
+  const handleApplySimpleUsbPreset = (presetId: 'cm108' | 'shari' | 'allscan-uci') => {
+    if (!data || !draft) return;
+    const p = data.presets[presetId];
+    setDraft({
+      ...draft,
+      simpleUsb: {
+        ...draft.simpleUsb,
+        preset: presetId,
+        carrierfrom: p.carrierfrom,
+        ctcssfrom: p.ctcssfrom,
+        invertptt: p.invertptt,
+        rxboost: p.rxboost,
+        plfilter: p.plfilter,
+        deemphasis: p.deemphasis,
+        preemphasis: p.preemphasis,
+        rxmixerset: p.rxmixerset,
+        txmixaset: p.txmixaset,
+        txmixbset: p.txmixbset,
+      },
+    });
+  };
+
+  const handleScanUsb = async () => {
+    setBusy('usb-scan');
+    setError(null);
+    try {
+      const usbScan = await apiRequest<Asl3StatusPayload['usbScan']>(
+        '/api/plugins/allstarlink3/usb-devices'
+      );
+      setData((prev) => (prev ? { ...prev, usbScan } : prev));
+      setNotice(
+        usbScan.devices.length > 0
+          ? `Detected ${usbScan.devices.length} USB audio device(s) on host.`
+          : 'USB scan completed: 0 physical USB audio devices currently attached to this host.'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'USB sound card scan failed.');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleSaveNode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!draft) return;
+    setBusy('save-node');
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        node: Asl3NodeEntry;
+        validation: NodeValidationResult;
+      }>('/api/plugins/allstarlink3/nodes', {
+        method: 'POST',
+        body: draft,
+      });
+
+      // Also persist nodelist interval if edited
+      await apiRequest('/api/plugins/allstarlink3/settings', {
+        method: 'PUT',
+        body: {
+          activeNodeNumber: res.node.nodeNumber,
+          nodelistRefreshMinutes: Number(nodelistInterval) || 30,
+        },
+      });
+
+      setValidation(res.validation);
+      await loadStatus(res.node.nodeNumber);
+      await onRefreshCore();
+      setNotice(
+        `Saved ${res.node.nodeType} node ${res.node.nodeNumber} (${res.node.channelDriver}) and regenerated rpt.conf, iax.conf, and simpleusb.conf.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save ASL3 node.');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleDeleteNode = async (nodeNumber: string) => {
+    setBusy(`delete:${nodeNumber}`);
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/api/plugins/allstarlink3/nodes/${encodeURIComponent(nodeNumber)}`, {
+        method: 'DELETE',
+      });
+      await loadStatus();
+      await onRefreshCore();
+      setNotice(`Removed ASL3 node ${nodeNumber}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete node.');
+    } finally {
+      setBusy(null);
     }
   };
 
@@ -137,11 +448,8 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
       setData((prev) =>
         prev ? { ...prev, preflight: res.preflight, lastInstallRun: res.installRun } : prev
       );
-      if (res.installRun.succeeded) {
-        setNotice(res.installRun.summary);
-      } else {
-        setError(res.installRun.summary);
-      }
+      if (res.installRun.succeeded) setNotice(res.installRun.summary);
+      else setError(res.installRun.summary);
       await onRefreshCore();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Installer execution failed.');
@@ -192,12 +500,12 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
         '/api/plugins/allstarlink3/nodes/connect',
         {
           method: 'POST',
-          body: { targetNode, mode: linkMode },
+          body: { localNode: selectedLocalNode, targetNode, mode: linkMode },
         }
       );
       setData((prev) => (prev ? { ...prev, linkedNodes: res.linkedNodes } : prev));
       setTargetNode('');
-      setNotice(`Linked node ${targetNode} (${linkMode}). ${res.note}`);
+      setNotice(`Node ${selectedLocalNode} linked ${targetNode} (${linkMode}). ${res.note}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to connect node.');
     } finally {
@@ -214,7 +522,7 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
         '/api/plugins/allstarlink3/nodes/disconnect',
         {
           method: 'POST',
-          body: { targetNode: nodeNumber },
+          body: { localNode: selectedLocalNode, targetNode: nodeNumber },
         }
       );
       setData((prev) => (prev ? { ...prev, linkedNodes: res.linkedNodes } : prev));
@@ -235,10 +543,10 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
         '/api/plugins/allstarlink3/dtmf',
         {
           method: 'POST',
-          body: { command },
+          body: { localNode: selectedLocalNode, command },
         }
       );
-      setNotice(`DTMF ${res.command}: ${res.output}`);
+      setNotice(`Node ${selectedLocalNode} DTMF ${res.command}: ${res.output}`);
       setDtmfInput('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'DTMF command failed.');
@@ -247,64 +555,56 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
     }
   };
 
-  const handleSaveConfig = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!form) return;
-    setBusy('config');
-    setError(null);
-    setNotice(null);
-    try {
-      await apiRequest('/api/plugins/allstarlink3/config', {
-        method: 'PUT',
-        body: form,
-      });
-      await loadStatus();
-      await onRefreshCore();
-      setNotice('ASL3 node configuration saved and rpt.conf / iax.conf regenerated.');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save ASL3 configuration.');
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  if (!data || !form) {
+  if (!data || !draft) {
     return (
       <div className="p-6 text-xs font-mono text-slate-500">
-        Loading AllStarLink 3 plugin state and Debian 13 host preflight...
+        Loading AllStarLink 3 configuration and hardware scanner...
       </div>
     );
   }
 
   const iaxLease = data.leases.find((l) => l.poolId === 'asl-iax');
-  const usrpLease = data.leases.find((l) => l.poolId === 'dvswitch-usrp');
   const installScriptText = data.preflight.commands.join('\n');
+
+  const updateSimpleUsbField = <K extends keyof SimpleUsbSettings>(
+    key: K,
+    value: SimpleUsbSettings[K]
+  ) => {
+    setDraft((prev) =>
+      prev
+        ? {
+            ...prev,
+            simpleUsb: {
+              ...prev.simpleUsb,
+              [key]: value,
+              preset: key === 'devstr' ? prev.simpleUsb.preset : 'custom',
+            },
+          }
+        : prev
+    );
+  };
 
   return (
     <div className="space-y-6">
-      {/* Header */}
+      {/* Header & Tab Strip */}
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pb-4 border-b border-slate-200 dark:border-[#1E2736]">
         <div>
           <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-[#E6EDF3]">
             AllStarLink 3 (ASL3)
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-[#8B98A9]">
-            Plugin #1 · Target OS: Debian 13 (Trixie) · Node{' '}
-            <span className="font-mono text-slate-900 dark:text-[#E6EDF3] font-semibold">
-              {data.config.nodeNumber}
-            </span>{' '}
-            · Fail-closed route <span className="font-mono">/api/plugins/allstarlink3/*</span>
+            Plugin #1 · Target OS: Debian 13 (Trixie) · {data.pluginConfig.nodes.length} Configured Node
+            {data.pluginConfig.nodes.length !== 1 ? 's' : ''} · IAX2 UDP {iaxLease?.port || 4569}
           </p>
         </div>
 
-        {/* Segmented Tab Navigation */}
         <div className="flex items-center p-1 bg-slate-100 dark:bg-[#0D1117] border border-slate-200 dark:border-[#1E2736] rounded-md overflow-x-auto shrink-0">
           {(
             [
+              { id: 'config', label: 'Node Configuration' },
               { id: 'installer', label: 'Debian 13 Installer' },
               { id: 'links', label: 'Node Links & DTMF' },
-              { id: 'config', label: 'Node Config' },
-              { id: 'files', label: 'rpt.conf / iax.conf' },
+              { id: 'files', label: 'Generated Configs' },
             ] as const
           ).map((t) => (
             <button
@@ -323,50 +623,6 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
         </div>
       </div>
 
-      {/* Bound Core Infrastructure Summary */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg p-4">
-          <div className="text-xs text-slate-500 dark:text-[#8B98A9]">IAX2 Port Lease</div>
-          <div className="mt-1.5 font-mono text-lg font-semibold text-amber-600 dark:text-amber-400 tabular-nums">
-            {iaxLease ? `UDP ${iaxLease.port}` : 'Unassigned'}
-          </div>
-          <div className="mt-1 text-xs font-mono text-slate-500 dark:text-[#7B8899]">
-            Pool: {iaxLease?.poolId || 'asl-iax'}
-          </div>
-        </div>
-
-        <div className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg p-4">
-          <div className="text-xs text-slate-500 dark:text-[#8B98A9]">USRP Cross-Mode Bridge</div>
-          <div className="mt-1.5 font-mono text-lg font-semibold text-slate-900 dark:text-[#E6EDF3] tabular-nums">
-            {usrpLease ? `UDP ${usrpLease.port}` : 'Disabled'}
-          </div>
-          <div className="mt-1 text-xs font-mono text-slate-500 dark:text-[#7B8899]">
-            {usrpLease ? 'Ready for DVSwitch Plugin #2' : 'Enable in Node Config'}
-          </div>
-        </div>
-
-        <div className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg p-4">
-          <div className="text-xs text-slate-500 dark:text-[#8B98A9]">Isolated Systemd Unit</div>
-          <div className="mt-1.5 font-mono text-xs font-semibold text-slate-900 dark:text-[#E6EDF3] truncate">
-            {data.instances[0]?.unitName || 'Not registered'}
-          </div>
-          <div className="mt-1 text-xs font-mono text-emerald-600 dark:text-emerald-400">
-            {data.instances[0]?.state || 'inactive'} ·{' '}
-            {data.instances[0]?.enabledAtBoot ? 'boot-enabled' : 'boot-disabled'}
-          </div>
-        </div>
-
-        <div className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg p-4">
-          <div className="text-xs text-slate-500 dark:text-[#8B98A9]">Core Audio Target</div>
-          <div className="mt-1.5 font-mono text-sm font-semibold text-slate-900 dark:text-[#E6EDF3] truncate">
-            {data.targets[0]?.id || 'None'}
-          </div>
-          <div className="mt-1 text-xs font-mono text-slate-500 dark:text-[#7B8899]">
-            Mode: {data.targets[0]?.mode || 'ASL3'} · {data.targets[0]?.txCount || 0} TX
-          </div>
-        </div>
-      </div>
-
       {error && (
         <div className="p-3 rounded-md border border-rose-500/30 bg-rose-500/10 text-xs text-rose-600 dark:text-rose-400">
           {error}
@@ -378,11 +634,538 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
         </div>
       )}
 
-      {/* TAB 1: DEBIAN 13 (TRIXIE) INSTALLER */}
+      {/* TAB 1: NODE CONFIGURATION (+ ADD NODE, PRIVATE/PUBLIC VALIDATION, SIMPLEUSB PRESETS, CM108 SCANNER, STARTUP MACRO) */}
+      {tab === 'config' && (
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+          {/* Left Column: Configured Nodes List + Add Node */}
+          <section className="xl:col-span-4 border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg overflow-hidden">
+            <div className="px-4 py-3.5 border-b border-slate-200 dark:border-[#1E2736] flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
+                Configured Nodes ({data.pluginConfig.nodes.length})
+              </h2>
+              <button
+                type="button"
+                onClick={handleStartAddNode}
+                className="px-3 py-1.5 text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-md flex items-center gap-1 whitespace-nowrap cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Node</span>
+              </button>
+            </div>
+
+            <div className="divide-y divide-slate-100 dark:divide-[#171F2C]">
+              {data.pluginConfig.nodes.map((node) => {
+                const selected = !isAddingNode && draft.nodeNumber === node.nodeNumber;
+                return (
+                  <div
+                    key={node.nodeNumber}
+                    onClick={() => handleSelectExistingNode(node)}
+                    className={`px-4 py-3 flex items-start justify-between gap-3 cursor-pointer transition-colors ${
+                      selected
+                        ? 'bg-amber-500/10'
+                        : 'hover:bg-slate-50 dark:hover:bg-[#141B27]'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 font-mono text-xs">
+                        <span className="font-semibold text-slate-900 dark:text-[#E6EDF3]">
+                          Node {node.nodeNumber}
+                        </span>
+                        <span className="text-slate-400" aria-hidden="true">
+                          ·
+                        </span>
+                        <span
+                          className={
+                            node.nodeType === 'private'
+                              ? 'text-slate-500 dark:text-[#8B98A9]'
+                              : 'text-emerald-600 dark:text-emerald-400 font-medium'
+                          }
+                        >
+                          {node.nodeType === 'private' ? 'Private' : 'Public'}
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-600 dark:text-[#9AA7B8] truncate mt-0.5">
+                        {node.label}
+                      </div>
+                      <div className="mt-1 font-mono text-[11px] text-slate-500 dark:text-[#7B8899]">
+                        {node.channelDriver}
+                        {node.channelDriver === 'SimpleUSB'
+                          ? ` (${node.simpleUsb.preset})`
+                          : node.channelDriver === 'USRP' && node.usrpPort
+                          ? ` · UDP ${node.usrpPort}`
+                          : ''}
+                        {node.startupMacro ? ` · macro ${node.startupMacro}` : ''}
+                      </div>
+                    </div>
+
+                    {data.pluginConfig.nodes.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleDeleteNode(node.nodeNumber);
+                        }}
+                        disabled={busy !== null}
+                        title={`Remove Node ${node.nodeNumber}`}
+                        className="p-1 text-slate-400 hover:text-rose-500 transition-colors cursor-pointer shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="p-4 border-t border-slate-200 dark:border-[#1E2736] space-y-2 text-xs">
+              <div className="font-medium text-slate-700 dark:text-slate-300">
+                Node Number Range Rules
+              </div>
+              <div className="font-mono text-[11px] text-slate-500 dark:text-[#8B98A9] space-y-1">
+                <div>1001–1999 · Private (local only, no registration)</div>
+                <div>2000+ · Public (validated via register.allstarlink.org)</div>
+              </div>
+            </div>
+          </section>
+
+          {/* Right Column: Add / Edit Node Form */}
+          <form
+            onSubmit={handleSaveNode}
+            className="xl:col-span-8 border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg p-6 space-y-6"
+          >
+            <div className="flex items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-[#1E2736]">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-[#E6EDF3]">
+                  {isAddingNode ? 'Add New AllStarLink 3 Node' : `Configure Node ${draft.nodeNumber}`}
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-[#8B98A9] mt-0.5">
+                  Automatically writes <span className="font-mono">rpt.conf</span>,{' '}
+                  <span className="font-mono">iax.conf</span>, and{' '}
+                  <span className="font-mono">simpleusb.conf</span> inside the isolated ASL3 instance.
+                </p>
+              </div>
+              {isAddingNode && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectExistingNode(data.pluginConfig.nodes[0])}
+                  className="text-xs text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
+
+            {/* Node Number + Auto Range & register.allstarlink.org Validation */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Node Number (1001–1999 Private · 2000+ Public)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    required
+                    pattern="\d{4,7}"
+                    value={draft.nodeNumber}
+                    readOnly={!isAddingNode}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        nodeNumber: e.target.value.replace(/\D/g, '').slice(0, 7),
+                      })
+                    }
+                    placeholder="e.g. 1999 or 55553"
+                    className={`w-full h-10 px-3 text-sm font-mono tabular-nums bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md ${
+                      !isAddingNode ? 'opacity-75 cursor-not-allowed' : ''
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    disabled={validatingNode || draft.nodeNumber.length < 4}
+                    onClick={() => void validateNodeNumber(draft.nodeNumber)}
+                    className="px-3 h-10 border border-slate-300 dark:border-[#243044] hover:bg-slate-100 dark:hover:bg-[#18202D] disabled:opacity-50 text-xs font-medium rounded-md flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {validatingNode ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                    )}
+                    <span>Validate</span>
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Node Label / Description
+                </label>
+                <input
+                  type="text"
+                  value={draft.label}
+                  onChange={(e) => setDraft({ ...draft, label: e.target.value })}
+                  placeholder="2m Repeater / SHARI Hotspot / USRP Bridge"
+                  maxLength={64}
+                  className="w-full h-10 px-3 text-sm bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
+                />
+              </div>
+            </div>
+
+            {/* Live Validation Output */}
+            {validation && (
+              <div
+                className={`p-3 rounded-md border text-xs font-mono flex items-start gap-2.5 ${
+                  !validation.valid
+                    ? 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                    : validation.nodeType === 'private'
+                    ? 'border-slate-300 dark:border-[#243044] bg-slate-50 dark:bg-[#0B0F17] text-slate-700 dark:text-slate-300'
+                    : validation.registeredOnServer
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                    : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400'
+                }`}
+              >
+                {validation.valid ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                ) : (
+                  <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                )}
+                <span>{validation.detail}</span>
+              </div>
+            )}
+
+            {/* Core Node Settings: RX Channel Driver, Duplex, Telemetry, Startup Macro */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  RX Channel Driver (rxchannel)
+                </label>
+                <select
+                  value={draft.channelDriver}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      channelDriver: e.target.value as Asl3ChannelDriver,
+                    })
+                  }
+                  className="w-full h-10 px-3 text-sm font-mono bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
+                >
+                  <option value="USRP">USRP (Cross-Mode / DVSwitch Bridge)</option>
+                  <option value="DAHDI/pseudo">DAHDI / pseudo (Hub / Software Node)</option>
+                  <option value="SimpleUSB">SimpleUSB (CM108 / SHARI / AllScan UCI)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Duplex Mode
+                </label>
+                <select
+                  value={draft.duplexMode}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      duplexMode: Number(e.target.value) as Asl3NodeEntry['duplexMode'],
+                    })
+                  }
+                  className="w-full h-10 px-3 text-sm bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
+                >
+                  <option value={0}>0 — Half-duplex, no telemetry or hang time</option>
+                  <option value={1}>1 — Half-duplex with telemetry & hang time</option>
+                  <option value={2}>2 — Full-duplex with telemetry (Repeater)</option>
+                  <option value={3}>3 — Full-duplex, no repeat audio</option>
+                  <option value={4}>4 — Full-duplex, repeat audio during telemetry</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Startup Macro (<span className="font-mono">startup_macro =</span>)
+                </label>
+                <input
+                  type="text"
+                  value={draft.startupMacro}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      startupMacro: e.target.value.toUpperCase(),
+                    })
+                  }
+                  placeholder="e.g. *355553 or *81"
+                  maxLength={64}
+                  className="w-full h-10 px-3 text-sm font-mono bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
+                />
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-[#7B8899]">
+                  DTMF sequence executed automatically when Asterisk initializes this node.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                    Telemetry Policy
+                  </label>
+                  <select
+                    value={draft.telemetryMode}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        telemetryMode: e.target.value as Asl3NodeEntry['telemetryMode'],
+                      })
+                    }
+                    className="w-full h-10 px-2.5 text-sm bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
+                  >
+                    <option value="timed">Timed</option>
+                    <option value="full">Full</option>
+                    <option value="minimal">Minimal</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                    Nodelist Sync (m)
+                  </label>
+                  <input
+                    type="number"
+                    min={5}
+                    max={1440}
+                    value={nodelistInterval}
+                    onChange={(e) => setNodelistInterval(e.target.value)}
+                    className="w-full h-10 px-3 text-sm font-mono tabular-nums bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* SIMPLEUSB SECTION (Presets + CM108 USB Sound Card Detection + 10 Parameters) */}
+            {draft.channelDriver === 'SimpleUSB' && (
+              <div className="pt-5 border-t border-slate-200 dark:border-[#1E2736] space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
+                      SimpleUSB Hardware Profile &amp; CM108 Detection
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-[#8B98A9] mt-0.5">
+                      Choose a hardware preset to load default <span className="font-mono">simpleusb.conf</span> parameters, then scan USB audio cards for <span className="font-mono">devstr</span>.
+                    </p>
+                  </div>
+
+                  {/* Preset Profile Selector */}
+                  <div className="flex items-center p-1 bg-slate-100 dark:bg-[#090C11] border border-slate-200 dark:border-[#1E2736] rounded-md shrink-0">
+                    {(['cm108', 'shari', 'allscan-uci'] as const).map((pid) => (
+                      <button
+                        key={pid}
+                        type="button"
+                        onClick={() => handleApplySimpleUsbPreset(pid)}
+                        className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
+                          draft.simpleUsb.preset === pid
+                            ? 'bg-amber-500 text-slate-950 font-semibold'
+                            : 'text-slate-600 dark:text-[#9AA7B8] hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        {data.presets[pid].label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {draft.simpleUsb.preset !== 'custom' && (
+                  <div className="text-xs text-slate-600 dark:text-[#9AA7B8]">
+                    Active preset: <span className="font-semibold text-slate-900 dark:text-[#E6EDF3]">{data.presets[draft.simpleUsb.preset].label}</span> — {data.presets[draft.simpleUsb.preset].notes}
+                  </div>
+                )}
+
+                {/* USB Sound Card Detection (CM108) & devstr */}
+                <div className="p-4 rounded-md border border-slate-200 dark:border-[#1E2736] bg-slate-50 dark:bg-[#0B0F17] space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-[#E6EDF3]">
+                      <Usb className="w-4 h-4 text-amber-500" />
+                      <span>USB Sound Card Detection (CM108 / C-Media)</span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={handleScanUsb}
+                      className="px-3 py-1.5 text-xs font-medium border border-slate-300 dark:border-[#243044] hover:bg-slate-200/60 dark:hover:bg-[#18202D] text-slate-800 dark:text-slate-200 rounded-md flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${busy === 'usb-scan' ? 'animate-spin' : ''}`} />
+                      <span>Scan USB Audio Devices</span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-end">
+                    <div>
+                      <label className="block text-xs text-slate-600 dark:text-[#9AA7B8] mb-1">
+                        Selected USB Identifier (<span className="font-mono">devstr =</span>)
+                      </label>
+                      <input
+                        type="text"
+                        value={draft.simpleUsb.devstr}
+                        onChange={(e) => updateSimpleUsbField('devstr', e.target.value)}
+                        placeholder="e.g. 1-1.2:1.0"
+                        className="w-full h-9 px-3 text-xs font-mono bg-white dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
+                      />
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-500 dark:text-[#7B8899] pb-2">
+                      Source: {data.usbScan.source} · {data.usbScan.devices.length} USB audio device(s) found
+                    </div>
+                  </div>
+
+                  {data.usbScan.devices.length > 0 ? (
+                    <div className="divide-y divide-slate-200 dark:divide-[#1E2736] border-t border-slate-200 dark:border-[#1E2736] pt-2">
+                      {data.usbScan.devices.map((dev) => (
+                        <div
+                          key={dev.devstr}
+                          className="py-2 flex items-center justify-between gap-3 text-xs font-mono"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-semibold text-amber-600 dark:text-amber-400">
+                              {dev.devstr}
+                            </span>{' '}
+                            <span className="text-slate-500">({dev.vidPid})</span>{' '}
+                            <span className="font-sans text-slate-700 dark:text-slate-300">
+                              {dev.chipHint} — {dev.product}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => updateSimpleUsbField('devstr', dev.devstr)}
+                            className="px-2.5 py-1 text-xs font-sans font-medium border border-amber-500/40 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 rounded whitespace-nowrap cursor-pointer"
+                          >
+                            Use devstr
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="text-xs text-slate-500 dark:text-[#8B98A9]">
+                      No physical CM108/USB audio FOB detected on this host. Connect a CM108 / SHARI / AllScan UCI device and click <strong>Scan USB Audio Devices</strong>, or enter a <span className="font-mono">devstr</span> manually above.
+                    </div>
+                  )}
+                </div>
+
+                {/* 10 simpleusb.conf Parameter Controls */}
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-mono text-slate-600 dark:text-[#9AA7B8] mb-1">
+                      carrierfrom
+                    </label>
+                    <select
+                      value={draft.simpleUsb.carrierfrom}
+                      onChange={(e) =>
+                        updateSimpleUsbField(
+                          'carrierfrom',
+                          e.target.value as SimpleUsbSettings['carrierfrom']
+                        )
+                      }
+                      className="w-full h-9 px-2 text-xs font-mono bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
+                    >
+                      <option value="usbinvert">usbinvert</option>
+                      <option value="usb">usb</option>
+                      <option value="no">no</option>
+                      <option value="vox">vox</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-mono text-slate-600 dark:text-[#9AA7B8] mb-1">
+                      ctcssfrom
+                    </label>
+                    <select
+                      value={draft.simpleUsb.ctcssfrom}
+                      onChange={(e) =>
+                        updateSimpleUsbField(
+                          'ctcssfrom',
+                          e.target.value as SimpleUsbSettings['ctcssfrom']
+                        )
+                      }
+                      className="w-full h-9 px-2 text-xs font-mono bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
+                    >
+                      <option value="no">no</option>
+                      <option value="usb">usb</option>
+                      <option value="usbinvert">usbinvert</option>
+                    </select>
+                  </div>
+
+                  {(
+                    [
+                      { key: 'invertptt', label: 'invertptt' },
+                      { key: 'rxboost', label: 'rxboost' },
+                      { key: 'plfilter', label: 'plfilter' },
+                      { key: 'deemphasis', label: 'deemphasis' },
+                      { key: 'preemphasis', label: 'preemphasis' },
+                    ] as const
+                  ).map((item) => (
+                    <div key={item.key}>
+                      <label className="block text-[11px] font-mono text-slate-600 dark:text-[#9AA7B8] mb-1">
+                        {item.label}
+                      </label>
+                      <select
+                        value={draft.simpleUsb[item.key]}
+                        onChange={(e) =>
+                          updateSimpleUsbField(item.key, Number(e.target.value) as 0 | 1)
+                        }
+                        className="w-full h-9 px-2 text-xs font-mono bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
+                      >
+                        <option value={0}>0 (Off)</option>
+                        <option value={1}>1 (On)</option>
+                      </select>
+                    </div>
+                  ))}
+
+                  {(
+                    [
+                      { key: 'rxmixerset', label: 'rxmixerset' },
+                      { key: 'txmixaset', label: 'txmixaset' },
+                      { key: 'txmixbset', label: 'txmixbset' },
+                    ] as const
+                  ).map((item) => (
+                    <div key={item.key}>
+                      <label className="block text-[11px] font-mono text-slate-600 dark:text-[#9AA7B8] mb-1">
+                        {item.label}
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={999}
+                        value={draft.simpleUsb[item.key]}
+                        onChange={(e) => updateSimpleUsbField(item.key, Number(e.target.value))}
+                        className="w-full h-9 px-2.5 text-xs font-mono tabular-nums bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="pt-4 border-t border-slate-200 dark:border-[#1E2736] flex items-center justify-between gap-4">
+              <div className="text-xs font-mono text-slate-500 dark:text-[#8B98A9]">
+                {draft.nodeType === 'private'
+                  ? 'Mode: Private Node (local only)'
+                  : 'Mode: Public Node (register.allstarlink.org)'}
+              </div>
+
+              <button
+                type="submit"
+                disabled={busy !== null}
+                className="px-4 py-2 bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-semibold text-xs rounded-md flex items-center gap-2 whitespace-nowrap cursor-pointer"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>
+                  {busy === 'save-node'
+                    ? 'Saving Node...'
+                    : isAddingNode
+                    ? 'Create Node & Generate Configs'
+                    : 'Save Node & Regenerate Configs'}
+                </span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* TAB 2: DEBIAN 13 (TRIXIE) INSTALLER */}
       {tab === 'installer' && (
         <div className="space-y-6">
           <div className="grid grid-cols-1 xl:grid-cols-5 gap-6">
-            {/* Official Debian 13 Installation Commands & Action */}
             <section className="xl:col-span-3 border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg p-5 space-y-4">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
@@ -390,7 +1173,9 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
                     Debian 13 (Trixie) ASL3 Installation Pipeline
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-[#8B98A9] mt-0.5">
-                    Configures the official AllStarLink APT repository and installs <span className="font-mono">asl3</span> and <span className="font-mono">asl3-update-nodelist</span>.
+                    Configures the official AllStarLink APT repository and installs{' '}
+                    <span className="font-mono">asl3</span> and{' '}
+                    <span className="font-mono">asl3-update-nodelist</span>.
                   </p>
                 </div>
                 <button
@@ -421,7 +1206,9 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
                         : 'text-amber-600 dark:text-amber-400 font-semibold'
                     }
                   >
-                    {data.preflight.isDebian13Trixie ? 'Debian 13 Trixie Verified' : 'Non-Trixie / Container Host'}
+                    {data.preflight.isDebian13Trixie
+                      ? 'Debian 13 Trixie Verified'
+                      : 'Non-Trixie / Container Host'}
                   </span>
                 </div>
 
@@ -462,10 +1249,9 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
               </div>
             </section>
 
-            {/* Included Packages & Host Binary Status */}
             <section className="xl:col-span-2 border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg p-5 space-y-4">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
-                Included Packages & Host Readiness
+                Included Packages &amp; Host Readiness
               </h2>
 
               <div className="divide-y divide-slate-100 dark:divide-[#171F2C]">
@@ -498,7 +1284,7 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
 
               <div className="pt-3 border-t border-slate-200 dark:border-[#1E2736]">
                 <div className="text-xs font-medium text-slate-500 dark:text-[#8B98A9] mb-2">
-                  Host Tooling & Binaries
+                  Host Tooling &amp; Binaries
                 </div>
                 <div className="grid grid-cols-2 gap-2 text-xs font-mono">
                   {data.preflight.binaries.map((b) => (
@@ -516,7 +1302,6 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
             </section>
           </div>
 
-          {/* Installer Execution Step Results */}
           {data.lastInstallRun && (
             <section className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg overflow-hidden">
               <div className="px-5 py-3.5 border-b border-slate-200 dark:border-[#1E2736] flex items-center justify-between gap-4">
@@ -569,320 +1354,205 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
         </div>
       )}
 
-      {/* TAB 2: NODE LINKS & DTMF */}
+      {/* TAB 3: NODE LINKS & DTMF */}
       {tab === 'links' && (
-        <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
-          <section className="xl:col-span-2 border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 dark:border-[#1E2736] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="space-y-4">
+          <div className="flex items-center gap-3 text-xs">
+            <span className="text-slate-500 dark:text-[#8B98A9]">Active Local Node:</span>
+            <select
+              value={selectedLocalNode}
+              onChange={(e) => setSelectedLocalNode(e.target.value)}
+              className="h-8 px-2.5 font-mono bg-white dark:bg-[#10151E] border border-slate-300 dark:border-[#243044] rounded-md"
+            >
+              {data.pluginConfig.nodes.map((n) => (
+                <option key={n.nodeNumber} value={n.nodeNumber}>
+                  Node {n.nodeNumber} ({n.nodeType} · {n.channelDriver})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+            <section className="xl:col-span-2 border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg overflow-hidden">
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-[#1E2736] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
+                    Linked AllStarLink Nodes ({data.linkedNodes.length})
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-[#8B98A9]">
+                    Dispatches fixed-argument asterisk -rx rpt fun commands (*3 transceive, *2 monitor, *1 disconnect)
+                  </p>
+                </div>
+
+                <form onSubmit={handleConnectNode} className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    required
+                    pattern="\d{4,7}"
+                    value={targetNode}
+                    onChange={(e) => setTargetNode(e.target.value.replace(/\D/g, '').slice(0, 7))}
+                    placeholder="Node # (e.g. 55553)"
+                    className="h-8 w-36 px-2.5 text-xs font-mono tabular-nums bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
+                  />
+                  <select
+                    value={linkMode}
+                    onChange={(e) => setLinkMode(e.target.value as 'transceive' | 'monitor')}
+                    className="h-8 px-2 text-xs bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
+                  >
+                    <option value="transceive">Transceive (*3)</option>
+                    <option value="monitor">Monitor (*2)</option>
+                  </select>
+                  <button
+                    type="submit"
+                    disabled={busy !== null}
+                    className="h-8 px-3 text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-md flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <Link2 className="w-3.5 h-3.5" />
+                    <span>Connect</span>
+                  </button>
+                </form>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-[#1E2736] text-xs font-medium text-slate-500 dark:text-[#8B98A9]">
+                      <th className="py-2.5 px-4">Remote Node</th>
+                      <th className="py-2.5 px-4">Link Mode</th>
+                      <th className="py-2.5 px-4">Connected Since</th>
+                      <th className="py-2.5 px-4 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-[#171F2C] text-xs font-mono tabular-nums">
+                    {data.linkedNodes.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={4}
+                          className="py-8 px-4 text-center font-sans text-slate-500 dark:text-[#8B98A9]"
+                        >
+                          No active remote AllStarLink links. Enter a 4–7 digit node number above to connect.
+                        </td>
+                      </tr>
+                    ) : (
+                      data.linkedNodes.map((n) => (
+                        <tr key={n.nodeNumber}>
+                          <td className="py-3 px-4 font-semibold text-slate-900 dark:text-[#E6EDF3]">
+                            Node {n.nodeNumber}
+                          </td>
+                          <td className="py-3 px-4 text-emerald-600 dark:text-emerald-400">
+                            {n.mode === 'transceive' ? 'Transceive (*3)' : 'Monitor (*2)'}
+                          </td>
+                          <td className="py-3 px-4 text-slate-500 dark:text-[#8B98A9]">
+                            {new Date(n.connectedAt).toLocaleTimeString([], { hour12: false })}
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            <button
+                              type="button"
+                              disabled={busy !== null}
+                              onClick={() => handleDisconnectNode(n.nodeNumber)}
+                              className="px-2.5 py-1 text-xs border border-rose-500/40 text-rose-500 hover:bg-rose-500/10 rounded inline-flex items-center gap-1 cursor-pointer"
+                            >
+                              <Unlink className="w-3 h-3" />
+                              <span>Disconnect</span>
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <section className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg p-5 space-y-4">
               <div>
                 <h2 className="text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
-                  Linked AllStarLink Nodes ({data.linkedNodes.length})
+                  Quick DTMF Macro Dispatch
                 </h2>
-                <p className="text-xs text-slate-500 dark:text-[#8B98A9]">
-                  Dispatches fixed-argument asterisk -rx rpt fun commands (*3 transceive, *2 monitor, *1 disconnect)
+                <p className="text-xs text-slate-500 dark:text-[#8B98A9] mt-0.5">
+                  Dispatched to Node {selectedLocalNode}
                 </p>
               </div>
 
-              <form onSubmit={handleConnectNode} className="flex items-center gap-2">
+              <div className="grid grid-cols-1 gap-2">
+                {[
+                  { code: '*70', label: 'Node Connection Status (*70)' },
+                  { code: '*80', label: 'Force Station ID (*80)' },
+                  { code: '*81', label: 'Announce Station Time (*81)' },
+                  { code: '*76', label: 'Disconnect All Links (*76)' },
+                ].map((m) => (
+                  <button
+                    key={m.code}
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() => handleSendDtmf(m.code)}
+                    className="px-3 py-2 text-left text-xs font-mono border border-slate-200 dark:border-[#243044] hover:border-amber-500/50 hover:bg-amber-500/5 text-slate-800 dark:text-slate-200 rounded-md transition-colors cursor-pointer"
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (dtmfInput.trim()) void handleSendDtmf(dtmfInput.trim());
+                }}
+                className="pt-3 border-t border-slate-200 dark:border-[#1E2736] flex gap-2"
+              >
                 <input
                   type="text"
-                  required
-                  pattern="\d{4,7}"
-                  value={targetNode}
-                  onChange={(e) => setTargetNode(e.target.value.replace(/\D/g, '').slice(0, 7))}
-                  placeholder="Node # (e.g. 55553)"
-                  className="h-8 w-36 px-2.5 text-xs font-mono tabular-nums bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
+                  value={dtmfInput}
+                  onChange={(e) => setDtmfInput(e.target.value.toUpperCase())}
+                  placeholder="Custom DTMF (*99...)"
+                  maxLength={16}
+                  className="flex-1 h-9 px-2.5 text-xs font-mono bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
                 />
-                <select
-                  value={linkMode}
-                  onChange={(e) => setLinkMode(e.target.value as 'transceive' | 'monitor')}
-                  className="h-8 px-2 text-xs bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
-                >
-                  <option value="transceive">Transceive (*3)</option>
-                  <option value="monitor">Monitor (*2)</option>
-                </select>
                 <button
                   type="submit"
-                  disabled={busy !== null}
-                  className="h-8 px-3 text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-md flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  disabled={busy !== null || !dtmfInput.trim()}
+                  className="h-9 px-3 text-xs font-semibold bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 rounded-md whitespace-nowrap cursor-pointer"
                 >
-                  <Link2 className="w-3.5 h-3.5" />
-                  <span>Connect</span>
+                  Send
                 </button>
               </form>
-            </div>
-
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-slate-200 dark:border-[#1E2736] text-xs font-medium text-slate-500 dark:text-[#8B98A9]">
-                    <th className="py-2.5 px-4">Remote Node</th>
-                    <th className="py-2.5 px-4">Link Mode</th>
-                    <th className="py-2.5 px-4">Connected Since</th>
-                    <th className="py-2.5 px-4 text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-[#171F2C] text-xs font-mono tabular-nums">
-                  {data.linkedNodes.length === 0 ? (
-                    <tr>
-                      <td colSpan={4} className="py-8 px-4 text-center font-sans text-slate-500 dark:text-[#8B98A9]">
-                        No active remote AllStarLink links. Enter a 4–7 digit node number above to connect.
-                      </td>
-                    </tr>
-                  ) : (
-                    data.linkedNodes.map((n) => (
-                      <tr key={n.nodeNumber}>
-                        <td className="py-3 px-4 font-semibold text-slate-900 dark:text-[#E6EDF3]">
-                          Node {n.nodeNumber}
-                        </td>
-                        <td className="py-3 px-4 text-emerald-600 dark:text-emerald-400">
-                          {n.mode === 'transceive' ? 'Transceive (*3)' : 'Monitor (*2)'}
-                        </td>
-                        <td className="py-3 px-4 text-slate-500 dark:text-[#8B98A9]">
-                          {new Date(n.connectedAt).toLocaleTimeString([], { hour12: false })}
-                        </td>
-                        <td className="py-3 px-4 text-right">
-                          <button
-                            type="button"
-                            disabled={busy !== null}
-                            onClick={() => handleDisconnectNode(n.nodeNumber)}
-                            className="px-2.5 py-1 text-xs border border-rose-500/40 text-rose-500 hover:bg-rose-500/10 rounded inline-flex items-center gap-1 cursor-pointer"
-                          >
-                            <Unlink className="w-3 h-3" />
-                            <span>Disconnect</span>
-                          </button>
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </section>
-
-          <section className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg p-5 space-y-4">
-            <div>
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
-                Quick DTMF Macro Dispatch
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-[#8B98A9] mt-0.5">
-                Standard app_rpt functions validated against strict DTMF allowlist
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 gap-2">
-              {[
-                { code: '*70', label: 'Node Connection Status (*70)' },
-                { code: '*80', label: 'Force Station ID (*80)' },
-                { code: '*81', label: 'Announce Station Time (*81)' },
-                { code: '*76', label: 'Disconnect All Links (*76)' },
-              ].map((m) => (
-                <button
-                  key={m.code}
-                  type="button"
-                  disabled={busy !== null}
-                  onClick={() => handleSendDtmf(m.code)}
-                  className="px-3 py-2 text-left text-xs font-mono border border-slate-200 dark:border-[#243044] hover:border-amber-500/50 hover:bg-amber-500/5 text-slate-800 dark:text-slate-200 rounded-md transition-colors cursor-pointer"
-                >
-                  {m.label}
-                </button>
-              ))}
-            </div>
-
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (dtmfInput.trim()) void handleSendDtmf(dtmfInput.trim());
-              }}
-              className="pt-3 border-t border-slate-200 dark:border-[#1E2736] flex gap-2"
-            >
-              <input
-                type="text"
-                value={dtmfInput}
-                onChange={(e) => setDtmfInput(e.target.value.toUpperCase())}
-                placeholder="Custom DTMF (*99...)"
-                maxLength={16}
-                className="flex-1 h-9 px-2.5 text-xs font-mono bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
-              />
-              <button
-                type="submit"
-                disabled={busy !== null || !dtmfInput.trim()}
-                className="h-9 px-3 text-xs font-semibold bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 rounded-md whitespace-nowrap cursor-pointer"
-              >
-                Send
-              </button>
-            </form>
-          </section>
+            </section>
+          </div>
         </div>
       )}
 
-      {/* TAB 3: NODE CONFIGURATION */}
-      {tab === 'config' && (
-        <form
-          onSubmit={handleSaveConfig}
-          className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg p-6 space-y-5 max-w-3xl"
-        >
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                AllStarLink Node Number
-              </label>
-              <input
-                type="text"
-                required
-                pattern="\d{4,7}"
-                value={form.nodeNumber}
-                onChange={(e) =>
-                  setForm({ ...form, nodeNumber: e.target.value.replace(/\D/g, '').slice(0, 7) })
-                }
-                className="w-full h-10 px-3 text-sm font-mono tabular-nums bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Channel Driver (rxchannel)
-              </label>
-              <select
-                value={form.channelDriver}
-                onChange={(e) =>
-                  setForm({
-                    ...form,
-                    channelDriver: e.target.value as Asl3Config['channelDriver'],
-                  })
-                }
-                className="w-full h-10 px-3 text-sm font-mono bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
-              >
-                <option value="USRP">USRP (Cross-Mode / DVSwitch Ready)</option>
-                <option value="SimpleUSB">SimpleUSB (RF Radio Interface)</option>
-                <option value="Pseudo">Pseudo (Hub / Allmon Bridge)</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Duplex Mode
-              </label>
-              <select
-                value={form.duplexMode}
-                onChange={(e) =>
-                  setForm({
-                    ...form,
-                    duplexMode: Number(e.target.value) as Asl3Config['duplexMode'],
-                  })
-                }
-                className="w-full h-10 px-3 text-sm bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
-              >
-                <option value={0}>0 — Half-duplex, no telemetry or hang time</option>
-                <option value={1}>1 — Half-duplex with telemetry & hang time (Simplex/Bridge)</option>
-                <option value={2}>2 — Full-duplex with telemetry (Repeater)</option>
-                <option value={3}>3 — Full-duplex, no repeat audio</option>
-                <option value={4}>4 — Full-duplex, repeat audio only during telemetry</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Nodelist Updater Interval (minutes)
-              </label>
-              <input
-                type="number"
-                min={5}
-                max={1440}
-                value={form.nodelistRefreshMinutes}
-                onChange={(e) =>
-                  setForm({ ...form, nodelistRefreshMinutes: Number(e.target.value) })
-                }
-                className="w-full h-10 px-3 text-sm font-mono tabular-nums bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                Telemetry Policy
-              </label>
-              <select
-                value={form.telemetryMode}
-                onChange={(e) =>
-                  setForm({
-                    ...form,
-                    telemetryMode: e.target.value as Asl3Config['telemetryMode'],
-                  })
-                }
-                className="w-full h-10 px-3 text-sm bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
-              >
-                <option value="timed">Timed (Recommended)</option>
-                <option value="full">Full Telemetry</option>
-                <option value="minimal">Minimal</option>
-              </select>
-            </div>
-
-            <div className="flex items-center pt-5">
-              <label className="flex items-center gap-2.5 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={form.usrpBridgeEnabled}
-                  onChange={(e) => setForm({ ...form, usrpBridgeEnabled: e.target.checked })}
-                  className="rounded border-slate-300 dark:border-[#243044] text-amber-500"
-                />
-                <span>Reserve USRP UDP bridge port from dvswitch-usrp pool</span>
-              </label>
-            </div>
-          </div>
-
-          <div className="pt-4 border-t border-slate-200 dark:border-[#1E2736] flex justify-end">
-            <button
-              type="submit"
-              disabled={busy !== null}
-              className="px-4 py-2 bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-semibold text-xs rounded-md flex items-center gap-2 whitespace-nowrap cursor-pointer"
-            >
-              <Save className="w-3.5 h-3.5" />
-              <span>{busy === 'config' ? 'Saving...' : 'Save & Regenerate Conf Files'}</span>
-            </button>
-          </div>
-        </form>
-      )}
-
-      {/* TAB 4: GENERATED CONFIGS */}
+      {/* TAB 4: GENERATED CONFIGS (rpt.conf / iax.conf / simpleusb.conf) */}
       {tab === 'files' && (
-        <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-          <section className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-[#1E2736] flex items-center justify-between">
-              <div className="flex items-center gap-2 text-xs font-mono font-semibold text-slate-900 dark:text-[#E6EDF3]">
-                <FileCode2 className="w-4 h-4 text-amber-500" />
-                <span>rpt.conf ({data.instances[0]?.instanceDir}/rpt.conf)</span>
+        <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+          {(
+            [
+              { key: 'rpt', file: 'rpt.conf', content: data.configs.rptConf },
+              { key: 'simpleusb', file: 'simpleusb.conf', content: data.configs.simpleUsbConf },
+              { key: 'iax', file: 'iax.conf', content: data.configs.iaxConf },
+            ] as const
+          ).map((doc) => (
+            <section
+              key={doc.key}
+              className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg overflow-hidden flex flex-col"
+            >
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-[#1E2736] flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-mono font-semibold text-slate-900 dark:text-[#E6EDF3] truncate">
+                  <FileCode2 className="w-4 h-4 text-amber-500 shrink-0" />
+                  <span className="truncate">{doc.file}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => copyText(doc.key, doc.content)}
+                  className="text-xs font-medium text-slate-500 hover:text-amber-500 whitespace-nowrap cursor-pointer"
+                >
+                  {copiedKey === doc.key ? 'Copied' : 'Copy'}
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => copyText('rpt', data.configs.rptConf)}
-                className="text-xs font-medium text-slate-500 hover:text-amber-500 cursor-pointer"
-              >
-                {copiedKey === 'rpt' ? 'Copied' : 'Copy'}
-              </button>
-            </div>
-            <pre className="bg-[#090C11] text-slate-200 font-mono text-xs p-4 overflow-x-auto leading-relaxed">
-              {data.configs.rptConf}
-            </pre>
-          </section>
-
-          <section className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-200 dark:border-[#1E2736] flex items-center justify-between">
-              <div className="flex items-center gap-2 text-xs font-mono font-semibold text-slate-900 dark:text-[#E6EDF3]">
-                <FileCode2 className="w-4 h-4 text-amber-500" />
-                <span>iax.conf ({data.instances[0]?.instanceDir}/iax.conf)</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => copyText('iax', data.configs.iaxConf)}
-                className="text-xs font-medium text-slate-500 hover:text-amber-500 cursor-pointer"
-              >
-                {copiedKey === 'iax' ? 'Copied' : 'Copy'}
-              </button>
-            </div>
-            <pre className="bg-[#090C11] text-slate-200 font-mono text-xs p-4 overflow-x-auto leading-relaxed">
-              {data.configs.iaxConf}
-            </pre>
-          </section>
+              <pre className="bg-[#090C11] text-slate-200 font-mono text-xs p-4 overflow-x-auto max-h-[540px] overflow-y-auto leading-relaxed flex-1">
+                {doc.content}
+              </pre>
+            </section>
+          ))}
         </div>
       )}
     </div>
