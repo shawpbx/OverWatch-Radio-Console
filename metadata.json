@@ -1,0 +1,8 @@
+{
+  "name": "OverWatch Radio Console",
+  "description": "Modular amateur radio repeater and digital voice operations console with live telemetry, central port broker, systemd instance isolation, and plugin architecture.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
