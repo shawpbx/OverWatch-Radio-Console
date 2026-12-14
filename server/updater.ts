@@ -59,7 +59,8 @@ async function runFixed(
   cmd: string,
   args: string[],
   cwd: string,
-  timeoutMs = 180000
+  timeoutMs = 180000,
+  extraEnv?: Record<string, string>
 ): Promise<{ ok: boolean; stdout: string; stderr: string; output: string; durationMs: number }> {
   const start = Date.now();
   try {
@@ -67,7 +68,7 @@ async function runFixed(
       cwd,
       timeout: timeoutMs,
       maxBuffer: 6 * 1024 * 1024,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...(extraEnv || {}) },
     });
     const output = [stdout, stderr].filter(Boolean).join('\n').trim().slice(-2500);
     return {
@@ -420,15 +421,18 @@ export async function applyGitHubUpdate(): Promise<GitHubUpdateApplyResult> {
       writeLocalCommitMarker(cwd, updatedCommit);
     }
 
+    // Always include devDependencies (tailwindcss, esbuild, tsx) even when systemd sets NODE_ENV=production
+    const npmBuildEnv = { NODE_ENV: 'development', npm_config_production: 'false' };
     const npmInstallRes = await runFixed(
       'npm',
-      ['install', '--no-audit', '--no-fund'],
+      ['install', '--include=dev', '--no-audit', '--no-fund'],
       cwd,
-      180000
+      180000,
+      npmBuildEnv
     );
     steps.push({
       id: 'npm-install',
-      command: 'npm install --no-audit --no-fund',
+      command: 'npm install --include=dev --no-audit --no-fund',
       status: npmInstallRes.ok ? 'ok' : 'error',
       output: npmInstallRes.output,
       durationMs: npmInstallRes.durationMs,
@@ -446,7 +450,7 @@ export async function applyGitHubUpdate(): Promise<GitHubUpdateApplyResult> {
       };
     }
 
-    const buildRes = await runFixed('npm', ['run', 'build'], cwd, 120000);
+    const buildRes = await runFixed('npm', ['run', 'build'], cwd, 120000, npmBuildEnv);
     steps.push({
       id: 'npm-build',
       command: 'npm run build',
@@ -462,6 +466,20 @@ export async function applyGitHubUpdate(): Promise<GitHubUpdateApplyResult> {
         updatedCommit,
         restartingService: false,
         summary: 'Frontend production build failed.',
+        steps,
+        completedAt: new Date().toISOString(),
+      };
+    }
+
+    const tsxBin = path.join(cwd, 'node_modules', '.bin', 'tsx');
+    if (!fs.existsSync(tsxBin)) {
+      return {
+        ok: false,
+        installMode,
+        previousCommit,
+        updatedCommit,
+        restartingService: false,
+        summary: 'Update aborted before restart because node_modules/.bin/tsx was missing after npm install.',
         steps,
         completedAt: new Date().toISOString(),
       };

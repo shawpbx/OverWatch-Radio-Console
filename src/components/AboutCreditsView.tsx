@@ -220,6 +220,27 @@ export const AboutCreditsView: React.FC = () => {
     void checkGitHubUpdate();
   }, [checkGitHubUpdate]);
 
+  const waitForRestartAndReload = useCallback(async () => {
+    // Give the backend 2.2s to trigger exit(1) and let systemd begin restarting
+    await new Promise((resolve) => setTimeout(resolve, 2200));
+    const deadline = Date.now() + 45000;
+    while (Date.now() < deadline) {
+      try {
+        const resp = await fetch('/api/auth/session', { cache: 'no-store' });
+        if (resp.ok) {
+          window.location.reload();
+          return;
+        }
+      } catch {
+        // Server still restarting; keep waiting
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+    setError(
+      'Service restart took longer than 45 seconds. Check status with: sudo systemctl status overwatch-console'
+    );
+  }, []);
+
   const handleApplyGitHubUpdate = async () => {
     setApplyingUpdate(true);
     setError(null);
@@ -231,12 +252,13 @@ export const AboutCreditsView: React.FC = () => {
       });
       setUpdateResult(res);
       if (res.ok) {
-        setNotice(res.summary);
         if (res.restartingService) {
-          setTimeout(() => {
-            window.location.reload();
-          }, 5500);
+          setNotice(
+            `${res.summary} Waiting for overwatch-console.service to come back online before reloading...`
+          );
+          void waitForRestartAndReload();
         } else {
+          setNotice(res.summary);
           await checkGitHubUpdate();
         }
       } else {

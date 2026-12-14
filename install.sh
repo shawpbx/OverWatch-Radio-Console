@@ -367,11 +367,11 @@ EOF
 
   log_info "Installing Node.js dependencies and building production WebUI..."
   if [[ -f "${app_dir}/package-lock.json" ]]; then
-    su -s /bin/bash "${SERVICE_USER}" -c "cd '${app_dir}' && npm ci"
+    su -s /bin/bash "${SERVICE_USER}" -c "cd '${app_dir}' && NODE_ENV=development npm ci --include=dev --no-audit --no-fund"
   else
-    su -s /bin/bash "${SERVICE_USER}" -c "cd '${app_dir}' && npm install"
+    su -s /bin/bash "${SERVICE_USER}" -c "cd '${app_dir}' && NODE_ENV=development npm install --include=dev --no-audit --no-fund"
   fi
-  su -s /bin/bash "${SERVICE_USER}" -c "cd '${app_dir}' && npm run build"
+  su -s /bin/bash "${SERVICE_USER}" -c "cd '${app_dir}' && NODE_ENV=development npm run build"
 
   log_ok "Production build complete."
 }
