@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../api';
 import { Sa818Panel } from './Sa818Panel';
+import { SimpleUsbTunePanel } from './SimpleUsbTunePanel';
 import type { AudioTarget, ManagedInstance, PortLease } from '../types';
 
 type Asl3ChannelDriver = 'USRP' | 'DAHDI/pseudo' | 'SimpleUSB';
@@ -160,7 +161,7 @@ interface Asl3StatusPayload {
   };
 }
 
-type Asl3Tab = 'config' | 'installer' | 'links' | 'files' | 'sa818';
+type Asl3Tab = 'config' | 'installer' | 'links' | 'files' | 'simpleusb-tune' | 'sa818';
 
 function makeBlankSimpleUsb(presetDef: SimpleUsbPresetDef, preset: SimpleUsbPresetId = 'cm108'): SimpleUsbSettings {
   return {
@@ -191,13 +192,14 @@ function classifyClientNode(raw: string): 'private' | 'public' | 'invalid' {
 export const AllStarLink3Panel: React.FC<{
   onRefreshCore: () => Promise<void>;
   sa818Enabled?: boolean;
-}> = ({ onRefreshCore, sa818Enabled = false }) => {
+  simpleUsbTuneEnabled?: boolean;
+}> = ({ onRefreshCore, sa818Enabled = false, simpleUsbTuneEnabled = false }) => {
   const [tab, setTab] = useState<Asl3Tab>('config');
   useEffect(() => {
-    if (!sa818Enabled && tab === 'sa818') {
+    if ((!sa818Enabled && tab === 'sa818') || (!simpleUsbTuneEnabled && tab === 'simpleusb-tune')) {
       setTab('config');
     }
-  }, [sa818Enabled, tab]);
+  }, [sa818Enabled, simpleUsbTuneEnabled, tab]);
   const [data, setData] = useState<Asl3StatusPayload | null>(null);
 
   // Multi-node editor state
@@ -730,6 +732,7 @@ export const AllStarLink3Panel: React.FC<{
               { id: 'installer' as const, label: 'Debian 13 Installer' },
               { id: 'links' as const, label: 'Node Links & DTMF' },
               { id: 'files' as const, label: 'Generated Configs' },
+              ...(simpleUsbTuneEnabled ? [{ id: 'simpleusb-tune' as const, label: 'SimpleUSB Tune' }] : []),
               ...(sa818Enabled ? [{ id: 'sa818' as const, label: 'SA818 Radios' }] : []),
             ]
           ).map((t) => (
@@ -1793,7 +1796,12 @@ export const AllStarLink3Panel: React.FC<{
         </div>
       )}
 
-      {/* TAB 5 (OPTIONAL PLUGIN #2): SA818 RADIO CONFIGURATOR */}
+      {/* TAB 5 (OPTIONAL PLUGIN): SIMPLEUSB TUNE GRAPHICAL CALIBRATOR */}
+      {tab === 'simpleusb-tune' && simpleUsbTuneEnabled && (
+        <SimpleUsbTunePanel embeddedInAsl onRefreshCore={onRefreshCore} />
+      )}
+
+      {/* TAB 6 (OPTIONAL PLUGIN #2): SA818 RADIO CONFIGURATOR */}
       {tab === 'sa818' && sa818Enabled && (
         <Sa818Panel
           embeddedInAsl

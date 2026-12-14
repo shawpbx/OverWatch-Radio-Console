@@ -163,18 +163,67 @@ export function clearSessionCookie(res: Response): void {
   res.setHeader('Set-Cookie', cookieHeader);
 }
 
-function isOriginAllowed(req: Request): boolean {
-  const origin = req.headers.origin;
+function isOriginAllowedFromHeaders(headers: Record<string, string | string[] | undefined>): boolean {
+  const origin = typeof headers.origin === 'string' ? headers.origin : undefined;
   if (!origin) return true; // Non-browser or same-origin navigation without Origin header
   try {
     const parsedOrigin = new URL(origin);
-    const forwardedHost = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim();
-    const expectedHost = forwardedHost || req.headers.host;
+    const rawForwarded = headers['x-forwarded-host'];
+    const forwardedHost = (Array.isArray(rawForwarded) ? rawForwarded[0] : rawForwarded)?.split(',')[0]?.trim();
+    const rawHost = headers.host;
+    const expectedHost = forwardedHost || (Array.isArray(rawHost) ? rawHost[0] : rawHost);
     if (!expectedHost) return false;
     return parsedOrigin.host === expectedHost;
   } catch {
     return false;
   }
+}
+
+function isOriginAllowed(req: Request): boolean {
+  return isOriginAllowedFromHeaders(req.headers);
+}
+
+/**
+ * Fail-closed authentication & Origin check for HTTP->WebSocket upgrades.
+ */
+export function authenticateUpgradeRequest(headers: Record<string, string | string[] | undefined>): {
+  ok: true;
+  session: AdminSession;
+} | {
+  ok: false;
+  statusCode: 401 | 403;
+  reason: string;
+} {
+  if (!isAuthInitialized()) {
+    return { ok: false, statusCode: 401, reason: 'Console admin credentials have not been initialized.' };
+  }
+  if (!isOriginAllowedFromHeaders(headers)) {
+    return { ok: false, statusCode: 403, reason: 'Origin mismatch rejected.' };
+  }
+  const rawCookie = typeof headers.cookie === 'string' ? headers.cookie : '';
+  if (!rawCookie) {
+    return { ok: false, statusCode: 401, reason: 'Authentication required.' };
+  }
+  let sid = '';
+  for (const part of rawCookie.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === COOKIE_NAME) {
+      sid = decodeURIComponent(part.slice(idx + 1).trim());
+      break;
+    }
+  }
+  if (!sid) {
+    return { ok: false, statusCode: 401, reason: 'Authentication required.' };
+  }
+  const session = sessions.get(sid);
+  if (!session || Date.now() > session.expiresAt) {
+    if (session) sessions.delete(sid);
+    return { ok: false, statusCode: 401, reason: 'Session expired.' };
+  }
+  session.expiresAt = Date.now() + SESSION_TTL_MS;
+  return { ok: true, session };
 }
 
 /**

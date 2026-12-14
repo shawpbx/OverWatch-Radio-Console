@@ -143,6 +143,26 @@ export function createDefaultState(): OverWatchPersistedState {
           linkedNodes: [],
         },
       },
+      'simpleusb-tune': {
+        id: 'simpleusb-tune',
+        installed: false,
+        enabled: false,
+        installedAt: null,
+        enabledAt: null,
+        config: {
+          txTimeoutSec: 120,
+        },
+      },
+      sa818: {
+        id: 'sa818',
+        installed: false,
+        enabled: false,
+        installedAt: null,
+        enabledAt: null,
+        config: {
+          radios: [],
+        },
+      },
     },
     instances: {},
     jobs: {

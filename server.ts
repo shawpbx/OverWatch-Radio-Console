@@ -1,9 +1,12 @@
 import 'dotenv/config';
 import express from 'express';
 import fs from 'fs';
+import http from 'http';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
+import { WebSocketServer } from 'ws';
 import {
+  authenticateUpgradeRequest,
   checkLoginRateLimit,
   claimInitialAdminPassword,
   clearLoginRateLimit,
@@ -30,6 +33,7 @@ import { diagProbePlugin } from './server/plugins/diag-probe.ts';
 import { netBeaconPlugin } from './server/plugins/net-beacon.ts';
 import { allstarlink3Plugin } from './server/plugins/allstarlink3.ts';
 import { sa818Plugin } from './server/plugins/sa818.ts';
+import { simpleUsbTunePlugin, simpleUsbTuneRuntime } from './server/plugins/simpleusb-tune.ts';
 import { exportSnapshot, importSnapshot } from './server/backup.ts';
 import {
   inferTimezoneFromZipPrefix,
@@ -51,10 +55,11 @@ function getCurrentHealth() {
 
 async function startServer() {
   // 1. Register Core + Installed Plugins & boot enabled ones
+  pluginRegistry.registerManifest(allstarlink3Plugin);
+  pluginRegistry.registerManifest(simpleUsbTunePlugin);
+  pluginRegistry.registerManifest(sa818Plugin);
   pluginRegistry.registerManifest(diagProbePlugin);
   pluginRegistry.registerManifest(netBeaconPlugin);
-  pluginRegistry.registerManifest(allstarlink3Plugin);
-  pluginRegistry.registerManifest(sa818Plugin);
   await pluginRegistry.bootEnabledPlugins();
   coreScheduler.start();
 
@@ -150,6 +155,7 @@ async function startServer() {
     eventBus.addClient(res, {
       health: getCurrentHealth(),
       station: store.get().station,
+      plugins: pluginRegistry.listPlugins(),
       audioTargets: audioRegistry.listTargets(),
       instances: systemdEngine.listInstances(),
     });
@@ -577,7 +583,37 @@ async function startServer() {
   }
 
   const port = 3000;
-  app.listen(port, '0.0.0.0', () => {
+  const httpServer = http.createServer(app);
+  const simpleUsbWss = new WebSocketServer({ noServer: true });
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    const pathname = (req.url || '').split('?')[0];
+    if (pathname !== '/ws/plugins/simpleusb-tune') {
+      return;
+    }
+
+    const authResult = authenticateUpgradeRequest(req.headers);
+    if (!authResult.ok) {
+      socket.write(
+        `HTTP/1.1 ${authResult.statusCode} ${authResult.statusCode === 403 ? 'Forbidden' : 'Unauthorized'}\r\nConnection: close\r\n\r\n`
+      );
+      socket.destroy();
+      return;
+    }
+
+    const pluginRec = store.get().plugins['simpleusb-tune'];
+    if (!pluginRec || !pluginRec.installed || !pluginRec.enabled) {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    simpleUsbWss.handleUpgrade(req, socket, head, (ws) => {
+      simpleUsbTuneRuntime.registerWebSocketClient(ws);
+    });
+  });
+
+  httpServer.listen(port, '0.0.0.0', () => {
     console.log(`[OverWatch Core] Radio Console listening on http://0.0.0.0:${port}`);
   });
 }
