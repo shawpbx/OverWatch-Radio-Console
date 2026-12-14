@@ -232,3 +232,63 @@ export type ConsoleNavId =
   | 'backup'
   | 'about'
   | `plugin:${string}`;
+
+export interface PublicConnectedNodeView {
+  nodeNumber: string;
+  nodeType: 'public' | 'private';
+  callsign: string | null;
+  frequency: string | null;
+  description: string | null;
+  location: string | null;
+  mode: 'transceive' | 'monitor' | 'connecting';
+  direction: 'IN' | 'OUT' | null;
+  connectedDuration: string | null;
+  connectState: string | null;
+  isLocalNode: boolean;
+  metadataSource: 'astdb' | 'rpt_extnodes' | 'local-config' | 'unknown';
+}
+
+export interface PublicLocalNodeView {
+  nodeNumber: string;
+  nodeType: 'public' | 'private';
+  label: string;
+  callsign: string;
+  frequency: string | null;
+  description: string | null;
+  location: string | null;
+  channelDriver: string | null;
+  duplexMode: number | null;
+  rxActive: boolean;
+  txActive: boolean;
+  uptime: string | null;
+  asteriskLive: boolean;
+  connectedCount: number;
+  connectedNodes: PublicConnectedNodeView[];
+}
+
+export interface PublicAsl3DashboardPayload {
+  generatedAt: string;
+  dataSource: 'asterisk-live' | 'overwatch-state';
+  station: {
+    callsign: string;
+    repeaterSuffix: string;
+    fullCallsign: string;
+    locationName: string;
+    state: string;
+    gridSquare: string;
+    timezone: string;
+  };
+  nodelist: {
+    available: boolean;
+    entryCount: number;
+    hasRichMetadata: boolean;
+    updatedAt: string | null;
+  };
+  summary: {
+    localNodeCount: number;
+    totalConnectedLinks: number;
+    activeTxNodes: number;
+    activeRxNodes: number;
+  };
+  nodes: PublicLocalNodeView[];
+}

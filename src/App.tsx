@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { apiRequest, setCsrfToken } from './api';
 import { AuthGate } from './components/AuthGate';
+import { PublicStatusDashboard } from './components/PublicStatusDashboard';
 import { TopHealthBar } from './components/TopHealthBar';
 import { OverviewView } from './components/OverviewView';
 import { StationIdentityView } from './components/StationIdentityView';
@@ -51,6 +52,7 @@ export default function App() {
   const [sseConnected, setSseConnected] = useState(false);
   const [sseFeed, setSseFeed] = useState<SSEFeedItem[]>([]);
   const [darkMode, setDarkMode] = useState(true);
+  const [showLoginView, setShowLoginView] = useState(false);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -276,6 +278,7 @@ export default function App() {
     }
     setCsrfToken(null);
     setCore(null);
+    setShowLoginView(false);
     await checkSession();
   };
 
@@ -296,16 +299,29 @@ export default function App() {
   }
 
   if (!session.authenticated) {
+    if (showLoginView) {
+      return (
+        <AuthGate
+          session={session}
+          onBackToPublic={() => setShowLoginView(false)}
+          onAuthenticated={({ username, csrfToken }) => {
+            setShowLoginView(false);
+            setSession((prev) =>
+              prev
+                ? { ...prev, initialized: true, authenticated: true, username, csrfToken }
+                : prev
+            );
+          }}
+        />
+      );
+    }
+
     return (
-      <AuthGate
+      <PublicStatusDashboard
         session={session}
-        onAuthenticated={({ username, csrfToken }) => {
-          setSession((prev) =>
-            prev
-              ? { ...prev, initialized: true, authenticated: true, username, csrfToken }
-              : prev
-          );
-        }}
+        darkMode={darkMode}
+        onToggleTheme={() => setDarkMode((v) => !v)}
+        onOpenLogin={() => setShowLoginView(true)}
       />
     );
   }

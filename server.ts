@@ -41,6 +41,7 @@ import {
   lookupZipLocation,
 } from './server/stationLookup.ts';
 import { applyGitHubUpdate, getGitHubUpdateStatus } from './server/updater.ts';
+import { getPublicAsl3DashboardStatus } from './server/publicDashboard.ts';
 
 function getCurrentHealth() {
   const counts = systemdEngine.getRunningCounts();
@@ -146,6 +147,21 @@ async function startServer() {
     revokeSession(req);
     clearSessionCookie(res);
     res.json({ ok: true });
+  });
+
+  // =========================================================================
+  // PUBLIC READ-ONLY PRE-LOGIN STATUS DASHBOARD (Core Built-In, No Auth)
+  // Strictly read-only ASL3 local node & active link telemetry (no secrets,
+  // no peer IPs, no connect/disconnect/DTMF/TX or configuration mutations).
+  // =========================================================================
+  app.get('/api/public/asl3-status', async (_req, res) => {
+    try {
+      const payload = await getPublicAsl3DashboardStatus();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(payload);
+    } catch {
+      res.status(503).json({ error: 'Public ASL3 status temporarily unavailable.' });
+    }
   });
 
   // =========================================================================

@@ -1,14 +1,15 @@
 import React, { useState } from 'react';
-import { Lock, Radio, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, Lock, Radio, ShieldCheck } from 'lucide-react';
 import { apiRequest, setCsrfToken } from '../api';
 import type { SessionInfo } from '../types';
 
 interface AuthGateProps {
   session: SessionInfo;
   onAuthenticated: (next: { username: string; csrfToken: string }) => void;
+  onBackToPublic?: () => void;
 }
 
-export const AuthGate: React.FC<AuthGateProps> = ({ session, onAuthenticated }) => {
+export const AuthGate: React.FC<AuthGateProps> = ({ session, onAuthenticated, onBackToPublic }) => {
   const isSetup = !session.initialized;
   const [username, setUsername] = useState('admin');
   const [password, setPassword] = useState('');
@@ -44,6 +45,16 @@ export const AuthGate: React.FC<AuthGateProps> = ({ session, onAuthenticated }) 
   return (
     <div className="min-h-screen flex items-center justify-center bg-[#F8FAFC] dark:bg-[#090C11] px-4 py-12">
       <div className="w-full max-w-md border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg p-8">
+        {onBackToPublic && (
+          <button
+            type="button"
+            onClick={onBackToPublic}
+            className="mb-5 inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-[#8B98A9] hover:text-amber-600 dark:hover:text-amber-400 transition-colors cursor-pointer"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Back to Public Status Dashboard</span>
+          </button>
+        )}
         <div className="flex items-center gap-3 mb-6">
           <div className="w-10 h-10 rounded-md bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-500 shrink-0">
             <Radio className="w-5 h-5" />
