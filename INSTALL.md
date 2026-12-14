@@ -70,6 +70,7 @@ sudo ./install.sh --with-asl3 --with-caddy
 | `--with-caddy` | Installs Caddy and configures an HTTPS reverse proxy on port `443` → `127.0.0.1:3000`. |
 | `--domain <fqdn>` | Enables Caddy with automatic Let's Encrypt HTTPS for the specified hostname. |
 | `--enable-sudoers` | Installs a scoped `/etc/sudoers.d/overwatch` policy allowing the `overwatch` user to control `overwatch-*` / `asterisk` units and run `asl3-update-nodelist`. |
+| `--update` | Pulls the latest code directly from GitHub (`shawpbx/OverWatch-Radio-Console`), rebuilds `/opt/overwatch/app`, preserves `.env` and `data/`, and restarts `overwatch-console.service`. |
 | `--install-dir <path>` | Custom installation root (default: `/opt/overwatch`). |
 | `--source-dir <path>` | Source directory containing `package.json` and `server.ts` (default: directory of `install.sh`). |
 | `--repo-url <url>` | Clone OverWatch directly from an `https://` Git repository URL. |
@@ -142,14 +143,51 @@ sudo systemctl status overwatch-console
 sudo journalctl -u overwatch-console -f
 ```
 
-### Upgrade OverWatch Radio Console
+### Updating OverWatch Radio Console from GitHub (Command Line)
 
-Pull the latest updates from GitHub and re-run `install.sh` (your `/opt/overwatch/.env` and `/opt/overwatch/data` are preserved automatically):
+All update methods automatically preserve your `/opt/overwatch/.env`, `/opt/overwatch/data` (admin credentials, Station Identity, Port Broker leases, and ASL3 nodes), and Caddy HTTPS configuration.
+
+#### Option 1 — One-Command Direct Update (Recommended)
+
+Pulls the latest `main` branch straight from `https://github.com/shawpbx/OverWatch-Radio-Console.git`, rebuilds the WebUI, and restarts `overwatch-console.service`:
 
 ```bash
-cd OverWatch-Radio-Console
-git pull
-sudo ./install.sh
+sudo /opt/overwatch/app/install.sh --update
+```
+
+#### Option 2 — Update via Your Local Git Clone
+
+If you cloned the repository into `~/OverWatch-Radio-Console`:
+
+```bash
+cd ~/OverWatch-Radio-Console
+git pull origin main
+chmod +x install.sh
+sudo ./install.sh --update
+```
+
+If `git pull` reports `Your local changes to the following files would be overwritten by merge`, discard the temporary local edits first (this only affects the git clone, never `/opt/overwatch/data` or `/opt/overwatch/.env`):
+
+```bash
+cd ~/OverWatch-Radio-Console
+git fetch origin main && git reset --hard origin/main
+chmod +x install.sh
+sudo ./install.sh --update
+```
+
+*(To also re-apply systemd, ASL3 package checks, or Caddy settings during an update, run `sudo ./install.sh --with-asl3 --with-caddy` instead of `--update`.)*
+
+#### Option 3 — Update from the Web Console
+
+1. Open **Install, Updates & Credits** in the bottom of the left sidebar (or click the **Update** button in the sidebar footer).
+2. Click **Check GitHub** to compare your installed commit with the latest commit on `shawpbx/OverWatch-Radio-Console`.
+3. Click **Update from GitHub** to pull, build, and automatically restart `overwatch-console.service`.
+
+#### Verify the Update
+
+```bash
+sudo systemctl status overwatch-console --no-pager
+sudo journalctl -u overwatch-console -n 25 --no-pager
 ```
 
 ### Backup & Restore

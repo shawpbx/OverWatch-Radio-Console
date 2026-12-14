@@ -77,6 +77,9 @@ sudo ./install.sh --with-asl3 --with-caddy
 
 # Or with a public domain for automatic Let's Encrypt HTTPS
 sudo ./install.sh --with-asl3 --domain radio.example.org
+
+# Update an existing installation directly from GitHub
+sudo /opt/overwatch/app/install.sh --update
 ```
 
 ---

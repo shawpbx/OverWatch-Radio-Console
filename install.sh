@@ -23,6 +23,7 @@
 #   --with-caddy           Install and configure Caddy HTTPS reverse proxy
 #   --domain <host>        Public FQDN or LAN hostname for Caddy (default: LAN self-signed TLS)
 #   --enable-sudoers       Install scoped /etc/sudoers.d/overwatch for systemd/ASL3 control
+#   --update               Pull latest code from GitHub, rebuild, and restart overwatch-console
 #   --skip-os-check        Bypass Debian 13 (Trixie) OS check
 #   --uninstall            Stop and remove OverWatch systemd service (preserves data backups)
 #   -h, --help             Show this help message
@@ -46,6 +47,7 @@ WITH_ASL3=0
 WITH_CADDY=0
 CADDY_DOMAIN=""
 ENABLE_SUDOERS=0
+UPDATE_ONLY=0
 SKIP_OS_CHECK=0
 UNINSTALL=0
 
@@ -118,6 +120,11 @@ parse_args() {
         ;;
       --enable-sudoers)
         ENABLE_SUDOERS=1
+        shift
+        ;;
+      --update)
+        UPDATE_ONLY=1
+        REPO_URL="${DEFAULT_REPO_URL}"
         shift
         ;;
       --skip-os-check)
@@ -314,7 +321,18 @@ deploy_application_files() {
       --exclude 'data' \
       --exclude '.env' \
       --exclude '.git' \
+      --exclude '.overwatch-commit' \
       "${SOURCE_DIR}/" "${app_dir}/"
+  fi
+
+  # Record deployed Git commit SHA so the Web Console Update button tracks installed version
+  if [[ -d "${SOURCE_DIR}/.git" ]] && command -v git >/dev/null 2>&1; then
+    local deployed_sha
+    deployed_sha="$(git -C "${SOURCE_DIR}" rev-parse HEAD 2>/dev/null || true)"
+    if [[ -n "${deployed_sha}" ]]; then
+      printf "%s\n" "${deployed_sha}" >"${app_dir}/.overwatch-commit"
+      chmod 0644 "${app_dir}/.overwatch-commit"
+    fi
   fi
 
   # Link persistent data directory so upgrades preserve state
@@ -566,6 +584,16 @@ main() {
 
   if [[ "${UNINSTALL}" -eq 1 ]]; then
     uninstall_overwatch
+  fi
+
+  if [[ "${UPDATE_ONLY}" -eq 1 ]]; then
+    log_info "Updating OverWatch Radio Console from ${REPO_URL} (branch: ${GIT_BRANCH})..."
+    create_service_user
+    deploy_application_files
+    log_info "Restarting ${SERVICE_NAME}.service..."
+    systemctl restart "${SERVICE_NAME}.service"
+    log_ok "OverWatch Radio Console updated and restarted successfully."
+    exit 0
   fi
 
   check_os

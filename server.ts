@@ -35,6 +35,7 @@ import {
   lookupCallsignIds,
   lookupZipLocation,
 } from './server/stationLookup.ts';
+import { applyGitHubUpdate, getGitHubUpdateStatus } from './server/updater.ts';
 
 function getCurrentHealth() {
   const counts = systemdEngine.getRunningCounts();
@@ -523,6 +524,24 @@ async function startServer() {
       installGuideText: readRootDoc('INSTALL.md'),
       installScriptText: readRootDoc('install.sh'),
     });
+  });
+
+  // GitHub Update Checker & Self-Updater (Fail-Closed Auth + CSRF)
+  coreRouter.get('/update/status', async (_req, res) => {
+    const status = await getGitHubUpdateStatus();
+    res.json(status);
+  });
+
+  coreRouter.post('/update/apply', async (_req, res) => {
+    try {
+      const result = await applyGitHubUpdate();
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (err) {
+      res.status(409).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'GitHub update failed.',
+      });
+    }
   });
 
   app.use('/api/core', coreRouter);

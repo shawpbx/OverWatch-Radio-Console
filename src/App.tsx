@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   Archive,
+  ArrowUpCircle,
   Clock,
   Cpu,
   IdCard,
@@ -448,16 +449,30 @@ export default function App() {
         </div>
       </nav>
 
-      <div className="p-3 border-t border-slate-200 dark:border-[#1E2736] text-[11px] font-mono text-slate-500 dark:text-[#667489] space-y-1">
-        <div>Operator: {session.username}</div>
-        <div>
-          DMR: {core.station.dmrId}
-          {core.station.nxdnId ? ` · NXDN: ${core.station.nxdnId}` : ''}
+      <div className="p-3 border-t border-slate-200 dark:border-[#1E2736] text-[11px] font-mono text-slate-500 dark:text-[#667489] space-y-2">
+        <div className="space-y-0.5">
+          <div>Operator: {session.username}</div>
+          <div>
+            DMR: {core.station.dmrId}
+            {core.station.nxdnId ? ` · NXDN: ${core.station.nxdnId}` : ''}
+          </div>
         </div>
         <button
           type="button"
           onClick={() => selectNav('about')}
-          className={`pt-1 text-left transition-colors cursor-pointer ${
+          className={`w-full px-2.5 py-1.5 rounded-md border text-xs font-sans font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+            activeNav === 'about'
+              ? 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-400'
+              : 'border-slate-200 dark:border-[#1E2736] bg-slate-50 dark:bg-[#10151E] text-slate-700 dark:text-[#C9D3DF] hover:border-amber-500/40 hover:text-amber-600 dark:hover:text-amber-400'
+          }`}
+        >
+          <ArrowUpCircle className="w-3.5 h-3.5 shrink-0" />
+          <span>Update from GitHub</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => selectNav('about')}
+          className={`text-left transition-colors cursor-pointer ${
             activeNav === 'about'
               ? 'text-amber-500 font-semibold'
               : 'text-slate-500 dark:text-[#7B8899] hover:text-slate-900 dark:hover:text-[#E6EDF3]'

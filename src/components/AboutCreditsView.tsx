@@ -1,5 +1,18 @@
-import React, { useEffect, useState } from 'react';
-import { BookOpen, Check, Copy, Download, Scale, Terminal } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  ArrowUpCircle,
+  BookOpen,
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  GitBranch,
+  Loader2,
+  RefreshCw,
+  Scale,
+  Terminal,
+  XCircle,
+} from 'lucide-react';
 import { apiRequest } from '../api';
 
 interface CoreDocsPayload {
@@ -8,6 +21,44 @@ interface CoreDocsPayload {
   creditsText: string;
   installGuideText: string;
   installScriptText: string;
+}
+
+interface UpdateStepResult {
+  id: string;
+  command: string;
+  status: 'ok' | 'error' | 'skipped';
+  output: string;
+  durationMs: number;
+}
+
+interface GitHubUpdateStatus {
+  repoUrl: string;
+  branch: string;
+  localVersion: string;
+  localCommit: string | null;
+  remoteCommit: string | null;
+  remoteMessage: string | null;
+  remoteAuthor: string | null;
+  remoteDate: string | null;
+  updateAvailable: boolean;
+  upToDate: boolean;
+  installMode: 'git-repo' | 'managed-app' | 'dev-preview';
+  canSelfUpdate: boolean;
+  runningUnderSystemd: boolean;
+  updateInProgress: boolean;
+  checkedAt: string;
+  error?: string;
+}
+
+interface GitHubUpdateApplyResult {
+  ok: boolean;
+  installMode: 'git-repo' | 'managed-app' | 'dev-preview';
+  previousCommit: string | null;
+  updatedCommit: string | null;
+  restartingService: boolean;
+  summary: string;
+  steps: UpdateStepResult[];
+  completedAt: string;
 }
 
 interface CreditItem {
@@ -134,19 +185,72 @@ cd OverWatch-Radio-Console
 chmod +x install.sh
 sudo ./install.sh --with-asl3 --with-caddy`;
 
+const CLI_UPDATE_CMD = `sudo /opt/overwatch/app/install.sh --update`;
+
 export const AboutCreditsView: React.FC = () => {
   const [tab, setTab] = useState<'install' | 'credits' | 'license'>('install');
   const [docs, setDocs] = useState<CoreDocsPayload | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<GitHubUpdateStatus | null>(null);
+  const [updateResult, setUpdateResult] = useState<GitHubUpdateApplyResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [copiedItem, setCopiedItem] = useState<'cmd' | 'script' | null>(null);
+  const [copiedItem, setCopiedItem] = useState<'cmd' | 'update-cmd' | 'script' | null>(null);
+
+  const checkGitHubUpdate = useCallback(async () => {
+    setCheckingUpdate(true);
+    setError(null);
+    try {
+      const status = await apiRequest<GitHubUpdateStatus>('/api/core/update/status');
+      setUpdateStatus(status);
+      if (status.error) {
+        setError(`GitHub check warning: ${status.error}`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to check GitHub for updates.');
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, []);
 
   useEffect(() => {
     void apiRequest<CoreDocsPayload>('/api/core/docs')
       .then(setDocs)
       .catch((err) => setError(err instanceof Error ? err.message : 'Unable to load console documentation.'));
-  }, []);
+    void checkGitHubUpdate();
+  }, [checkGitHubUpdate]);
 
-  const handleCopy = async (kind: 'cmd' | 'script', text: string) => {
+  const handleApplyGitHubUpdate = async () => {
+    setApplyingUpdate(true);
+    setError(null);
+    setNotice(null);
+    setUpdateResult(null);
+    try {
+      const res = await apiRequest<GitHubUpdateApplyResult>('/api/core/update/apply', {
+        method: 'POST',
+      });
+      setUpdateResult(res);
+      if (res.ok) {
+        setNotice(res.summary);
+        if (res.restartingService) {
+          setTimeout(() => {
+            window.location.reload();
+          }, 5500);
+        } else {
+          await checkGitHubUpdate();
+        }
+      } else {
+        setError(res.summary);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'GitHub update failed.');
+    } finally {
+      setApplyingUpdate(false);
+    }
+  };
+
+  const handleCopy = async (kind: 'cmd' | 'update-cmd' | 'script', text: string) => {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedItem(kind);
@@ -174,11 +278,10 @@ export const AboutCreditsView: React.FC = () => {
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-4 border-b border-slate-200 dark:border-[#1E2736]">
         <div>
           <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-[#E6EDF3]">
-            Install Guide, Credits &amp; License
+            Updates, Install Guide &amp; License
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-[#8B98A9]">
-            OverWatch Radio Console · Debian 13 Installer (<span className="font-mono">install.sh</span>,{' '}
-            <span className="font-mono">INSTALL.md</span>) · GNU GPLv3
+            OverWatch Radio Console · GitHub Updater (<span className="font-mono">shawpbx/OverWatch-Radio-Console</span>) · GNU GPLv3
           </p>
         </div>
 
@@ -193,7 +296,7 @@ export const AboutCreditsView: React.FC = () => {
             }`}
           >
             <Terminal className="w-3.5 h-3.5" />
-            <span>Install &amp; How-To</span>
+            <span>Updates &amp; Install</span>
           </button>
           <button
             type="button"
@@ -227,9 +330,157 @@ export const AboutCreditsView: React.FC = () => {
           {error}
         </div>
       )}
+      {notice && (
+        <div className="p-3 rounded-md border border-emerald-500/30 bg-emerald-500/10 text-xs text-emerald-700 dark:text-emerald-400">
+          {notice}
+        </div>
+      )}
 
       {tab === 'install' && (
         <div className="space-y-5">
+          {/* GitHub Self-Updater Panel */}
+          <section className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-[#1E2736]">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-[#E6EDF3] flex items-center gap-2">
+                  <GitBranch className="w-4 h-4 text-amber-500" />
+                  <span>GitHub Software Update (shawpbx/OverWatch-Radio-Console)</span>
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-[#8B98A9] mt-0.5">
+                  Checks <span className="font-mono">main</span> on GitHub and pulls, rebuilds, and restarts while preserving <span className="font-mono">.env</span> and <span className="font-mono">data/</span>.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={checkingUpdate || applyingUpdate}
+                  onClick={() => void checkGitHubUpdate()}
+                  className="px-3 py-1.5 text-xs font-medium rounded border border-slate-200 dark:border-[#1E2736] text-slate-700 dark:text-[#C9D3DF] hover:bg-slate-50 dark:hover:bg-[#161D2A] disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+                  <span>Check GitHub</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={applyingUpdate || checkingUpdate || !updateStatus?.canSelfUpdate}
+                  onClick={() => void handleApplyGitHubUpdate()}
+                  className="px-3.5 py-1.5 text-xs font-semibold rounded bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 flex items-center gap-1.5 cursor-pointer"
+                >
+                  {applyingUpdate ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <ArrowUpCircle className="w-3.5 h-3.5" />
+                  )}
+                  <span>{applyingUpdate ? 'Updating...' : 'Update from GitHub'}</span>
+                </button>
+              </div>
+            </div>
+
+            {updateStatus && (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs font-mono">
+                <div className="p-3 rounded-md border border-slate-200 dark:border-[#1E2736] bg-slate-50 dark:bg-[#0B0F17]">
+                  <div className="text-[11px] text-slate-500 dark:text-[#7B8899]">Installed Build</div>
+                  <div className="mt-1 font-semibold text-slate-900 dark:text-[#E6EDF3]">
+                    v{updateStatus.localVersion} ·{' '}
+                    {updateStatus.localCommit ? updateStatus.localCommit.slice(0, 7) : 'untracked'}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500 dark:text-[#8B98A9]">
+                    Mode: {updateStatus.installMode}
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-md border border-slate-200 dark:border-[#1E2736] bg-slate-50 dark:bg-[#0B0F17]">
+                  <div className="text-[11px] text-slate-500 dark:text-[#7B8899]">Latest on GitHub (main)</div>
+                  <div className="mt-1 font-semibold text-slate-900 dark:text-[#E6EDF3]">
+                    {updateStatus.remoteCommit ? updateStatus.remoteCommit.slice(0, 7) : 'Unavailable'}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500 dark:text-[#8B98A9] truncate">
+                    {updateStatus.remoteMessage || 'Click Check GitHub'}
+                  </div>
+                </div>
+
+                <div className="p-3 rounded-md border border-slate-200 dark:border-[#1E2736] bg-slate-50 dark:bg-[#0B0F17]">
+                  <div className="text-[11px] text-slate-500 dark:text-[#7B8899]">Status</div>
+                  <div
+                    className={`mt-1 font-semibold ${
+                      updateStatus.upToDate
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : updateStatus.updateAvailable
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {updateStatus.upToDate
+                      ? 'Up to date'
+                      : updateStatus.updateAvailable
+                      ? 'Update available'
+                      : 'Check required'}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500 dark:text-[#8B98A9]">
+                    {updateStatus.canSelfUpdate
+                      ? updateStatus.runningUnderSystemd
+                        ? 'Auto-restarts systemd service'
+                        : 'Manual restart after build'
+                      : 'Preview mode (use CLI on Debian host)'}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* CLI Update One-Liner */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-md bg-[#090C11] border border-[#1E2736]">
+              <div className="font-mono text-xs text-cyan-300 overflow-x-auto">
+                <span className="text-slate-500 select-none">CLI Update: </span>
+                {CLI_UPDATE_CMD}
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleCopy('update-cmd', CLI_UPDATE_CMD)}
+                className="px-2.5 py-1 text-xs font-medium rounded border border-[#243044] text-slate-200 hover:bg-[#161E2B] flex items-center gap-1.5 shrink-0 cursor-pointer"
+              >
+                {copiedItem === 'update-cmd' ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+                <span>{copiedItem === 'update-cmd' ? 'Copied' : 'Copy CLI'}</span>
+              </button>
+            </div>
+
+            {updateResult && updateResult.steps.length > 0 && (
+              <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-[#1E2736]">
+                <div className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Update Execution Steps
+                </div>
+                <div className="space-y-2">
+                  {updateResult.steps.map((step) => (
+                    <div
+                      key={step.id}
+                      className="p-2.5 rounded border border-slate-200 dark:border-[#1E2736] bg-slate-50 dark:bg-[#090C11] text-xs font-mono"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200">
+                          {step.status === 'ok' ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                          ) : (
+                            <XCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                          )}
+                          <span>{step.command}</span>
+                        </span>
+                        <span className="text-[11px] text-slate-500">{step.durationMs}ms</span>
+                      </div>
+                      {step.output && (
+                        <pre className="mt-1.5 text-[11px] text-slate-600 dark:text-[#8B98A9] whitespace-pre-wrap break-words max-h-32 overflow-y-auto">
+                          {step.output}
+                        </pre>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </section>
+
           <section className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg p-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-200 dark:border-[#1E2736]">
               <div>
