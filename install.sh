@@ -48,6 +48,7 @@ WITH_CADDY=0
 CADDY_DOMAIN=""
 ENABLE_SUDOERS=0
 UPDATE_ONLY=0
+POST_UPDATE_ONLY=0
 SKIP_OS_CHECK=0
 UNINSTALL=0
 
@@ -125,6 +126,10 @@ parse_args() {
       --update)
         UPDATE_ONLY=1
         REPO_URL="${DEFAULT_REPO_URL}"
+        shift
+        ;;
+      --post-update)
+        POST_UPDATE_ONLY=1
         shift
         ;;
       --skip-os-check)
@@ -418,19 +423,22 @@ EOF
 
 configure_asterisk_permissions() {
   # Grant the least-privilege overwatch user group-write access to /etc/asterisk config files
-  # so ASL3 Node Configuration & SimpleUSB Tune can surgically update rpt.conf, simpleusb.conf, and iax.conf.
+  # so ASL3 Node Configuration & SimpleUSB Tune can surgically update rpt.conf, simpleusb.conf, and iax.conf,
+  # while keeping the setgid bit so newly written/renamed files remain group-owned by asterisk (0660).
   if [[ -d /etc/asterisk ]]; then
     if getent group asterisk >/dev/null 2>&1; then
       usermod -aG asterisk "${SERVICE_USER}" || true
       chgrp asterisk /etc/asterisk || true
-      chmod g+rwx /etc/asterisk || true
+      chmod g+rwxs /etc/asterisk || true
       for conf in /etc/asterisk/rpt.conf /etc/asterisk/simpleusb.conf /etc/asterisk/iax.conf; do
         if [[ -f "${conf}" ]]; then
           chgrp asterisk "${conf}" || true
           chmod g+rw "${conf}" || true
         fi
       done
-      log_ok "Configured asterisk group write access for /etc/asterisk/{rpt,simpleusb,iax}.conf."
+      log_ok "Configured asterisk group write + setgid access for /etc/asterisk/{rpt,simpleusb,iax}.conf."
+    else
+      log_warn "Group 'asterisk' not found; skipping /etc/asterisk group ownership update."
     fi
   fi
 
@@ -438,8 +446,13 @@ configure_asterisk_permissions() {
   local unit_file="/etc/systemd/system/${SERVICE_NAME}.service"
   if [[ -f "${unit_file}" ]] && ! grep -q -- '-/etc/asterisk' "${unit_file}"; then
     log_info "Updating ${unit_file} ReadWritePaths to allow /etc/asterisk config provisioning..."
-    sed -i -E 's|^ReadWritePaths=(.*)$|ReadWritePaths=\1 -/etc/asterisk|' "${unit_file}"
+    if grep -q '^ReadWritePaths=' "${unit_file}"; then
+      sed -i -E 's|^ReadWritePaths=(.*)$|ReadWritePaths=\1 -/etc/asterisk|' "${unit_file}"
+    else
+      sed -i -E "/^ProtectSystem=/a ReadWritePaths=${INSTALL_DIR} ${INSTANCE_ROOT} -/etc/asterisk" "${unit_file}"
+    fi
     systemctl daemon-reload
+    log_ok "Updated ${unit_file} ReadWritePaths and reloaded systemd."
   fi
 }
 
@@ -624,10 +637,23 @@ main() {
     uninstall_overwatch
   fi
 
+  if [[ "${POST_UPDATE_ONLY}" -eq 1 ]]; then
+    create_service_user
+    configure_asterisk_permissions
+    log_info "Restarting ${SERVICE_NAME}.service..."
+    systemctl restart "${SERVICE_NAME}.service"
+    log_ok "OverWatch Radio Console updated and restarted successfully."
+    exit 0
+  fi
+
   if [[ "${UPDATE_ONLY}" -eq 1 ]]; then
     log_info "Updating OverWatch Radio Console from ${REPO_URL} (branch: ${GIT_BRANCH})..."
     create_service_user
     deploy_application_files
+    # Re-exec the newly synced install.sh so any new permission or systemd unit migrations run immediately
+    if [[ -f "${INSTALL_DIR}/app/install.sh" ]]; then
+      exec bash "${INSTALL_DIR}/app/install.sh" --post-update --install-dir "${INSTALL_DIR}"
+    fi
     configure_asterisk_permissions
     log_info "Restarting ${SERVICE_NAME}.service..."
     systemctl restart "${SERVICE_NAME}.service"

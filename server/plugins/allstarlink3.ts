@@ -1328,14 +1328,41 @@ function writeFileAtomicallyIfWritable(targetPath: string, content: string): { o
   if (!fs.existsSync(dir)) {
     return { ok: false, reason: `Directory ${dir} does not exist on this host.` };
   }
+
+  let targetGid: number | null = null;
+  try {
+    targetGid = fs.existsSync(targetPath) ? fs.statSync(targetPath).gid : fs.statSync(dir).gid;
+  } catch {
+    targetGid = null;
+  }
+
+  const tmp = `${targetPath}.overwatch.tmp.${process.pid}`;
   try {
     fs.accessSync(dir, fs.constants.W_OK);
-    const tmp = `${targetPath}.overwatch.tmp.${process.pid}`;
-    fs.writeFileSync(tmp, content, { encoding: 'utf-8', mode: 0o640 });
+    fs.writeFileSync(tmp, content, { encoding: 'utf-8', mode: 0o660 });
+    // Explicitly preserve group ownership (e.g., asterisk) and 0660 permissions (bypassing UMask=0022)
+    // so Asterisk and susb tune save retain full read/write access without making files world-readable.
+    if (targetGid !== null) {
+      try {
+        fs.chownSync(tmp, -1, targetGid);
+      } catch {
+        // Ignore if not a member of targetGid; setgid bit on /etc/asterisk handles group inheritance
+      }
+    }
+    try {
+      fs.chmodSync(tmp, 0o660);
+    } catch {
+      // ignore
+    }
     fs.renameSync(tmp, targetPath);
     return { ok: true };
   } catch (err) {
-    // Fallback: attempt direct write if target file itself is group-writable (e.g., asterisk group)
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch {
+      // ignore cleanup error
+    }
+    // Fallback: attempt direct in-place write if target file itself is group-writable (preserves owner/group)
     try {
       fs.accessSync(targetPath, fs.constants.W_OK);
       fs.writeFileSync(targetPath, content, { encoding: 'utf-8' });
