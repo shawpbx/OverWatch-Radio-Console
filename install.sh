@@ -17,7 +17,7 @@
 # Options:
 #   --install-dir <path>   Application root (default: /opt/overwatch)
 #   --source-dir <path>    Local OverWatch source directory (default: directory of install.sh)
-#   --repo-url <url>       Git repository URL if installing without local source files
+#   --repo-url <url>       Git repository URL (default: https://github.com/shawpbx/OverWatch-Radio-Console.git)
 #   --branch <name>        Git branch when using --repo-url (default: main)
 #   --with-asl3            Install AllStarLink 3 (asl3 + asl3-update-nodelist) for Debian 13
 #   --with-caddy           Install and configure Caddy HTTPS reverse proxy
@@ -32,6 +32,7 @@ set -euo pipefail
 umask 027
 
 # Defaults
+DEFAULT_REPO_URL="https://github.com/shawpbx/OverWatch-Radio-Console.git"
 INSTALL_DIR="/opt/overwatch"
 INSTANCE_ROOT="/opt/overwatch/instances"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -285,6 +286,11 @@ deploy_application_files() {
 
   local app_dir="${INSTALL_DIR}/app"
   install -d -m 0755 "${app_dir}"
+
+  if [[ -z "${REPO_URL}" && ( ! -f "${SOURCE_DIR}/package.json" || ! -f "${SOURCE_DIR}/server.ts" ) ]]; then
+    log_info "Local source files not found in ${SOURCE_DIR}; defaulting to ${DEFAULT_REPO_URL}"
+    REPO_URL="${DEFAULT_REPO_URL}"
+  fi
 
   if [[ -n "${REPO_URL}" ]]; then
     log_info "Cloning OverWatch Radio Console from ${REPO_URL} (branch: ${GIT_BRANCH})..."

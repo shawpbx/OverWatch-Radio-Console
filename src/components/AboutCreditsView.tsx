@@ -128,7 +128,10 @@ const CREDIT_SECTIONS: CreditSection[] = [
   },
 ];
 
-const QUICK_INSTALL_CMD = `chmod +x install.sh
+const QUICK_INSTALL_CMD = `sudo apt update && sudo apt install -y git
+git clone https://github.com/shawpbx/OverWatch-Radio-Console.git
+cd OverWatch-Radio-Console
+chmod +x install.sh
 sudo ./install.sh --with-asl3 --with-caddy`;
 
 export const AboutCreditsView: React.FC = () => {
@@ -258,8 +261,13 @@ export const AboutCreditsView: React.FC = () => {
               </div>
             </div>
             <pre className="bg-[#090C11] text-cyan-300 font-mono text-xs p-4 rounded-md overflow-x-auto leading-relaxed">
-{`# Core Console + AllStarLink 3 (Debian 13) + Caddy LAN HTTPS
+{`# 1. Clone from GitHub (https://github.com/shawpbx/OverWatch-Radio-Console)
+sudo apt update && sudo apt install -y git
+git clone https://github.com/shawpbx/OverWatch-Radio-Console.git
+cd OverWatch-Radio-Console
 chmod +x install.sh
+
+# 2. Install Core Console + AllStarLink 3 (Debian 13) + Caddy LAN HTTPS
 sudo ./install.sh --with-asl3 --with-caddy
 
 # Or with a public domain (automatic Let's Encrypt HTTPS)

@@ -13,31 +13,49 @@ This guide walks you through installing and running **OverWatch Radio Console** 
 
 ---
 
-## 2. Quick Install (Recommended)
+## 2. Download from GitHub & Install
 
-From inside your OverWatch Radio Console directory on your Debian 13 host:
+Source repository: **https://github.com/shawpbx/OverWatch-Radio-Console**
 
-### Option A — Core Console + AllStarLink 3 + LAN HTTPS (Caddy)
+### Method 1 — Clone with Git (Recommended)
 
 ```bash
+sudo apt update && sudo apt install -y git
+git clone https://github.com/shawpbx/OverWatch-Radio-Console.git
+cd OverWatch-Radio-Console
 chmod +x install.sh
+```
+
+Then choose an installation profile:
+
+#### Option A — Core Console + AllStarLink 3 + LAN HTTPS (Caddy)
+
+```bash
 sudo ./install.sh --with-asl3 --with-caddy
 ```
 
-### Option B — Core Console + AllStarLink 3 + Public Domain (Automatic Let's Encrypt HTTPS)
+#### Option B — Core Console + AllStarLink 3 + Public Domain (Automatic Let's Encrypt HTTPS)
 
 Ensure your domain's DNS `A`/`AAAA` record points to your server and TCP ports `80` and `443` are reachable:
 
 ```bash
-chmod +x install.sh
 sudo ./install.sh --with-asl3 --domain radio.example.org
 ```
 
-### Option C — Core Console Only (Localhost / Custom Reverse Proxy)
+#### Option C — Core Console Only (Localhost / Custom Reverse Proxy)
 
 ```bash
-chmod +x install.sh
 sudo ./install.sh
+```
+
+### Method 2 — Standalone Installer Script Download
+
+If you prefer to download only `install.sh` (it will automatically clone `https://github.com/shawpbx/OverWatch-Radio-Console.git`):
+
+```bash
+wget https://raw.githubusercontent.com/shawpbx/OverWatch-Radio-Console/main/install.sh
+chmod +x install.sh
+sudo ./install.sh --with-asl3 --with-caddy
 ```
 
 > **Important (HTTPS & Session Cookies):** OverWatch protects admin sessions with `HttpOnly; Secure; SameSite=None; Partitioned` cookies. Browsers allow `Secure` cookies over `http://localhost:3000`, but require **HTTPS** when accessing the console over a LAN IP or domain name. Passing `--with-caddy` (for LAN self-signed TLS) or `--domain <fqdn>` (for automatic Let's Encrypt TLS) handles HTTPS automatically and enables real-time SSE streaming (`flush_interval -1`).
@@ -126,9 +144,11 @@ sudo journalctl -u overwatch-console -f
 
 ### Upgrade OverWatch Radio Console
 
-Pull or copy the latest release into your source directory and re-run `install.sh` (your `/opt/overwatch/.env` and `/opt/overwatch/data` are preserved automatically):
+Pull the latest updates from GitHub and re-run `install.sh` (your `/opt/overwatch/.env` and `/opt/overwatch/data` are preserved automatically):
 
 ```bash
+cd OverWatch-Radio-Console
+git pull
 sudo ./install.sh
 ```
 

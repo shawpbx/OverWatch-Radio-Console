@@ -67,6 +67,9 @@ sudo apt install asl3 asl3-update-nodelist
 For full step-by-step instructions, CLI flags, firewall ports, Caddy HTTPS setup, and troubleshooting, see **[`INSTALL.md`](./INSTALL.md)**.
 
 ```bash
+sudo apt update && sudo apt install -y git
+git clone https://github.com/shawpbx/OverWatch-Radio-Console.git
+cd OverWatch-Radio-Console
 chmod +x install.sh
 
 # Core Console + AllStarLink 3 (Debian 13) + Caddy LAN HTTPS
