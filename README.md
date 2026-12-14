@@ -70,13 +70,12 @@ For full step-by-step instructions, CLI flags, firewall ports, Caddy HTTPS setup
 sudo apt update && sudo apt install -y git
 git clone https://github.com/shawpbx/OverWatch-Radio-Console.git
 cd OverWatch-Radio-Console
-chmod +x install.sh
 
 # Core Console + AllStarLink 3 (Debian 13) + Caddy LAN HTTPS
-sudo ./install.sh --with-asl3 --with-caddy
+sudo bash ./install.sh --with-asl3 --with-caddy
 
 # Or with a public domain for automatic Let's Encrypt HTTPS
-sudo ./install.sh --with-asl3 --domain radio.example.org
+sudo bash ./install.sh --with-asl3 --domain radio.example.org
 
 # Update an existing installation directly from GitHub
 sudo /opt/overwatch/app/install.sh --update

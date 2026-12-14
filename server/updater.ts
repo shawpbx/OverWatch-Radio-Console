@@ -408,6 +408,15 @@ export async function applyGitHubUpdate(): Promise<GitHubUpdateApplyResult> {
         };
       }
 
+      try {
+        const installedScript = path.join(cwd, 'install.sh');
+        if (fs.existsSync(installedScript)) {
+          fs.chmodSync(installedScript, 0o755);
+        }
+      } catch {
+        // non-fatal
+      }
+
       writeLocalCommitMarker(cwd, updatedCommit);
     }
 

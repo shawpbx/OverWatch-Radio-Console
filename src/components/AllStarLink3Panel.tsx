@@ -20,6 +20,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { apiRequest } from '../api';
+import { Sa818Panel } from './Sa818Panel';
 import type { AudioTarget, ManagedInstance, PortLease } from '../types';
 
 type Asl3ChannelDriver = 'USRP' | 'DAHDI/pseudo' | 'SimpleUSB';
@@ -159,7 +160,7 @@ interface Asl3StatusPayload {
   };
 }
 
-type Asl3Tab = 'config' | 'installer' | 'links' | 'files';
+type Asl3Tab = 'config' | 'installer' | 'links' | 'files' | 'sa818';
 
 function makeBlankSimpleUsb(presetDef: SimpleUsbPresetDef, preset: SimpleUsbPresetId = 'cm108'): SimpleUsbSettings {
   return {
@@ -187,10 +188,16 @@ function classifyClientNode(raw: string): 'private' | 'public' | 'invalid' {
   return 'invalid';
 }
 
-export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }> = ({
-  onRefreshCore,
-}) => {
+export const AllStarLink3Panel: React.FC<{
+  onRefreshCore: () => Promise<void>;
+  sa818Enabled?: boolean;
+}> = ({ onRefreshCore, sa818Enabled = false }) => {
   const [tab, setTab] = useState<Asl3Tab>('config');
+  useEffect(() => {
+    if (!sa818Enabled && tab === 'sa818') {
+      setTab('config');
+    }
+  }, [sa818Enabled, tab]);
   const [data, setData] = useState<Asl3StatusPayload | null>(null);
 
   // Multi-node editor state
@@ -719,11 +726,12 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
         <div className="flex items-center p-1 bg-slate-100 dark:bg-[#0D1117] border border-slate-200 dark:border-[#1E2736] rounded-md overflow-x-auto shrink-0">
           {(
             [
-              { id: 'config', label: 'Node Configuration' },
-              { id: 'installer', label: 'Debian 13 Installer' },
-              { id: 'links', label: 'Node Links & DTMF' },
-              { id: 'files', label: 'Generated Configs' },
-            ] as const
+              { id: 'config' as const, label: 'Node Configuration' },
+              { id: 'installer' as const, label: 'Debian 13 Installer' },
+              { id: 'links' as const, label: 'Node Links & DTMF' },
+              { id: 'files' as const, label: 'Generated Configs' },
+              ...(sa818Enabled ? [{ id: 'sa818' as const, label: 'SA818 Radios' }] : []),
+            ]
           ).map((t) => (
             <button
               key={t.id}
@@ -1783,6 +1791,18 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
             </section>
           ))}
         </div>
+      )}
+
+      {/* TAB 5 (OPTIONAL PLUGIN #2): SA818 RADIO CONFIGURATOR */}
+      {tab === 'sa818' && sa818Enabled && (
+        <Sa818Panel
+          embeddedInAsl
+          aslNodes={data.pluginConfig.nodes.map((n) => ({
+            nodeNumber: n.nodeNumber,
+            label: n.label,
+          }))}
+          onRefreshCore={onRefreshCore}
+        />
       )}
     </div>
   );

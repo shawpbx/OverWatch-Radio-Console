@@ -93,7 +93,10 @@ export const PluginRegistryView: React.FC<PluginRegistryViewProps> = ({
                 Plugin #1: <span className="text-emerald-600 dark:text-emerald-400 font-semibold">allstarlink3</span> · Registered (Debian 13 Trixie · asl3 + asl3-update-nodelist)
               </div>
               <div>
-                Plugin #2: <span className="text-slate-900 dark:text-[#E6EDF3]">dvswitch</span> · Next Slot · Pools md380-emu + dvswitch-usrp · AudioTarget DVSwitch
+                Plugin #2: <span className="text-emerald-600 dark:text-emerald-400 font-semibold">sa818</span> · Registered (Optional SA818 Radio Configurator · Nested under ASL3)
+              </div>
+              <div>
+                Plugin #3: <span className="text-slate-900 dark:text-[#E6EDF3]">dvswitch</span> · Next Slot · Pools md380-emu + dvswitch-usrp · AudioTarget DVSwitch
               </div>
             </div>
           </div>
@@ -239,10 +242,12 @@ export const PluginRegistryView: React.FC<PluginRegistryViewProps> = ({
                           {l.protocol.toUpperCase()} {l.port} ({l.poolId || 'direct'})
                         </div>
                       ))
-                    ) : (
+                    ) : plugin.ports.length > 0 ? (
                       <div className="text-slate-500 dark:text-[#7B8899]">
                         Declares {plugin.ports.map((p) => `${p.protocol.toUpperCase()} (${p.poolId || p.preferredPort})`).join(', ')}
                       </div>
+                    ) : (
+                      <div className="text-slate-500 dark:text-[#7B8899]">None (Local Hardware / Utility)</div>
                     )}
                   </div>
                 </div>
@@ -250,7 +255,7 @@ export const PluginRegistryView: React.FC<PluginRegistryViewProps> = ({
                 <div>
                   <div className="text-slate-500 dark:text-[#8B98A9] mb-1">Systemd Units & Route</div>
                   <div className="font-mono text-slate-800 dark:text-slate-200 space-y-0.5">
-                    <div>{plugin.systemdUnits.join(', ')}</div>
+                    <div>{plugin.systemdUnits.length > 0 ? plugin.systemdUnits.join(', ') : 'On-demand (No daemon)'}</div>
                     <div className="text-[11px] text-slate-500 dark:text-[#7B8899]">
                       /api/plugins/{plugin.id}/* (Auth+CSRF)
                     </div>

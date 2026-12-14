@@ -29,6 +29,7 @@ import { pluginRegistry } from './server/pluginRegistry.ts';
 import { diagProbePlugin } from './server/plugins/diag-probe.ts';
 import { netBeaconPlugin } from './server/plugins/net-beacon.ts';
 import { allstarlink3Plugin } from './server/plugins/allstarlink3.ts';
+import { sa818Plugin } from './server/plugins/sa818.ts';
 import { exportSnapshot, importSnapshot } from './server/backup.ts';
 import {
   inferTimezoneFromZipPrefix,
@@ -53,6 +54,7 @@ async function startServer() {
   pluginRegistry.registerManifest(diagProbePlugin);
   pluginRegistry.registerManifest(netBeaconPlugin);
   pluginRegistry.registerManifest(allstarlink3Plugin);
+  pluginRegistry.registerManifest(sa818Plugin);
   await pluginRegistry.bootEnabledPlugins();
   coreScheduler.start();
 

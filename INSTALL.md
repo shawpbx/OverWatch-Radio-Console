@@ -23,7 +23,6 @@ Source repository: **https://github.com/shawpbx/OverWatch-Radio-Console**
 sudo apt update && sudo apt install -y git
 git clone https://github.com/shawpbx/OverWatch-Radio-Console.git
 cd OverWatch-Radio-Console
-chmod +x install.sh
 ```
 
 Then choose an installation profile:
@@ -31,7 +30,7 @@ Then choose an installation profile:
 #### Option A — Core Console + AllStarLink 3 + LAN HTTPS (Caddy)
 
 ```bash
-sudo ./install.sh --with-asl3 --with-caddy
+sudo bash ./install.sh --with-asl3 --with-caddy
 ```
 
 #### Option B — Core Console + AllStarLink 3 + Public Domain (Automatic Let's Encrypt HTTPS)
@@ -39,13 +38,13 @@ sudo ./install.sh --with-asl3 --with-caddy
 Ensure your domain's DNS `A`/`AAAA` record points to your server and TCP ports `80` and `443` are reachable:
 
 ```bash
-sudo ./install.sh --with-asl3 --domain radio.example.org
+sudo bash ./install.sh --with-asl3 --domain radio.example.org
 ```
 
 #### Option C — Core Console Only (Localhost / Custom Reverse Proxy)
 
 ```bash
-sudo ./install.sh
+sudo bash ./install.sh
 ```
 
 ### Method 2 — Standalone Installer Script Download
@@ -162,20 +161,18 @@ If you cloned the repository into `~/OverWatch-Radio-Console`:
 ```bash
 cd ~/OverWatch-Radio-Console
 git pull origin main
-chmod +x install.sh
-sudo ./install.sh --update
+sudo bash ./install.sh --update
 ```
 
-If `git pull` reports `Your local changes to the following files would be overwritten by merge`, discard the temporary local edits first (this only affects the git clone, never `/opt/overwatch/data` or `/opt/overwatch/.env`):
+If `git pull` reports `Your local changes to the following files would be overwritten by merge` (for example after running `chmod +x install.sh`), reset the clone first (this never touches `/opt/overwatch/data` or `/opt/overwatch/.env`):
 
 ```bash
 cd ~/OverWatch-Radio-Console
 git fetch origin main && git reset --hard origin/main
-chmod +x install.sh
-sudo ./install.sh --update
+sudo bash ./install.sh --update
 ```
 
-*(To also re-apply systemd, ASL3 package checks, or Caddy settings during an update, run `sudo ./install.sh --with-asl3 --with-caddy` instead of `--update`.)*
+*(To also re-apply systemd, ASL3 package checks, or Caddy settings during an update, run `sudo bash ./install.sh --with-asl3 --with-caddy` instead of `--update`.)*
 
 #### Option 3 — Update from the Web Console
 

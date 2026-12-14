@@ -182,8 +182,7 @@ const CREDIT_SECTIONS: CreditSection[] = [
 const QUICK_INSTALL_CMD = `sudo apt update && sudo apt install -y git
 git clone https://github.com/shawpbx/OverWatch-Radio-Console.git
 cd OverWatch-Radio-Console
-chmod +x install.sh
-sudo ./install.sh --with-asl3 --with-caddy`;
+sudo bash ./install.sh --with-asl3 --with-caddy`;
 
 const CLI_UPDATE_CMD = `sudo /opt/overwatch/app/install.sh --update`;
 
@@ -516,13 +515,12 @@ export const AboutCreditsView: React.FC = () => {
 sudo apt update && sudo apt install -y git
 git clone https://github.com/shawpbx/OverWatch-Radio-Console.git
 cd OverWatch-Radio-Console
-chmod +x install.sh
 
 # 2. Install Core Console + AllStarLink 3 (Debian 13) + Caddy LAN HTTPS
-sudo ./install.sh --with-asl3 --with-caddy
+sudo bash ./install.sh --with-asl3 --with-caddy
 
 # Or with a public domain (automatic Let's Encrypt HTTPS)
-sudo ./install.sh --with-asl3 --domain radio.example.org`}
+sudo bash ./install.sh --with-asl3 --domain radio.example.org`}
             </pre>
           </section>
 

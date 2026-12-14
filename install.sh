@@ -325,6 +325,10 @@ deploy_application_files() {
       "${SOURCE_DIR}/" "${app_dir}/"
   fi
 
+  if [[ -f "${app_dir}/install.sh" ]]; then
+    chmod 0755 "${app_dir}/install.sh"
+  fi
+
   # Record deployed Git commit SHA so the Web Console Update button tracks installed version
   if [[ -d "${SOURCE_DIR}/.git" ]] && command -v git >/dev/null 2>&1; then
     local deployed_sha

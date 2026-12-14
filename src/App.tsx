@@ -4,6 +4,7 @@ import {
   Archive,
   ArrowUpCircle,
   Clock,
+  CornerDownRight,
   Cpu,
   IdCard,
   Network,
@@ -24,6 +25,7 @@ import { SchedulerAudioView } from './components/SchedulerAudioView';
 import { BackupRestoreView } from './components/BackupRestoreView';
 import { DiagProbePanel, NetBeaconPanel } from './components/PluginPanels';
 import { AllStarLink3Panel } from './components/AllStarLink3Panel';
+import { Sa818Panel } from './components/Sa818Panel';
 import { AboutCreditsView } from './components/AboutCreditsView';
 import type {
   AudioTarget,
@@ -307,8 +309,15 @@ export default function App() {
   }
 
   const asl3Plugin = core.plugins.find((p) => p.id === 'allstarlink3');
+  const sa818Plugin = core.plugins.find((p) => p.id === 'sa818');
+  const sa818Enabled = Boolean(sa818Plugin?.installed && sa818Plugin?.enabled);
+  const asl3NodesForSelect = Array.isArray(
+    (asl3Plugin?.config as { nodes?: { nodeNumber: string; label: string }[] } | undefined)?.nodes
+  )
+    ? ((asl3Plugin?.config as { nodes: { nodeNumber: string; label: string }[] }).nodes)
+    : [];
   const enabledPluginNavs = core.plugins.filter(
-    (p) => p.installed && p.enabled && p.uiComponent && p.id !== 'allstarlink3'
+    (p) => p.installed && p.enabled && p.uiComponent && p.id !== 'allstarlink3' && p.id !== 'sa818'
   );
 
   const coreNavItems: { id: ConsoleNavId; label: string; icon: React.ReactNode; alert?: boolean }[] = [
@@ -409,6 +418,24 @@ export default function App() {
                   <span className="font-mono text-[10px] text-slate-400 shrink-0">Off</span>
                 )}
               </button>
+              {sa818Enabled && (
+                <ul className="mt-0.5 space-y-0.5">
+                  <li>
+                    <button
+                      type="button"
+                      onClick={() => selectNav('plugin:sa818')}
+                      className={`w-full flex items-center gap-2 pl-7 pr-2.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                        activeNav === 'plugin:sa818'
+                          ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400 font-semibold'
+                          : 'text-slate-600 dark:text-[#9AA7B8] hover:text-slate-900 dark:hover:text-[#E6EDF3] hover:bg-slate-100 dark:hover:bg-[#161E2B]'
+                      }`}
+                    >
+                      <CornerDownRight className="w-3.5 h-3.5 shrink-0 text-slate-400 dark:text-[#667489]" />
+                      <span className="truncate">SA818 Radio Config</span>
+                    </button>
+                  </li>
+                </ul>
+              )}
             </li>
           </ul>
         </div>
@@ -595,7 +622,33 @@ export default function App() {
           </div>
         );
       }
-      return <AllStarLink3Panel onRefreshCore={loadBootstrap} />;
+      return <AllStarLink3Panel onRefreshCore={loadBootstrap} sa818Enabled={sa818Enabled} />;
+    }
+
+    if (activeNav === 'plugin:sa818') {
+      if (!sa818Enabled) {
+        return (
+          <div className="p-6 border border-slate-200 dark:border-[#1E2736] rounded-lg text-sm text-slate-500 space-y-2">
+            <div>
+              Optional plugin <span className="font-mono">sa818</span> (SA818 Radio Configurator) is not installed or enabled.
+            </div>
+            <button
+              type="button"
+              onClick={() => selectNav('plugins')}
+              className="px-3.5 py-2 text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-md cursor-pointer"
+            >
+              Open Plugin Registry
+            </button>
+          </div>
+        );
+      }
+      return (
+        <Sa818Panel
+          aslNodes={asl3NodesForSelect}
+          onNavigateAsl={() => selectNav('plugin:allstarlink3')}
+          onRefreshCore={loadBootstrap}
+        />
+      );
     }
 
     return null;
