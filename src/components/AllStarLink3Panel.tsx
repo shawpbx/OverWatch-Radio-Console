@@ -159,6 +159,7 @@ interface Asl3StatusPayload {
   lastInstallRun: Asl3InstallRun | null;
   configs: {
     rptConf: string;
+    rptDFiles?: Record<string, string>;
     iaxConf: string;
     simpleUsbConf: string;
   };
@@ -986,9 +987,11 @@ export const AllStarLink3Panel: React.FC<{
                   {isAddingNode ? 'Add New AllStarLink 3 Node' : `Configure Node ${draft.nodeNumber}`}
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-[#8B98A9] mt-0.5">
-                  Automatically writes <span className="font-mono">rpt.conf</span>,{' '}
-                  <span className="font-mono">iax.conf</span>, and{' '}
-                  <span className="font-mono">simpleusb.conf</span> inside the isolated ASL3 instance.
+                  Automatically writes modular{' '}
+                  <span className="font-mono">/etc/asterisk/rpt.d/{draft.nodeNumber.trim() || '<node#>'}.conf</span>{' '}
+                  (loaded via <span className="font-mono">#tryinclude rpt.d/*.conf</span>),{' '}
+                  <span className="font-mono">simpleusb.conf</span>, and{' '}
+                  <span className="font-mono">iax.conf</span>, then runs <span className="font-mono">rpt reload</span>.
                 </p>
               </div>
               {isAddingNode && (
@@ -1163,12 +1166,18 @@ export const AllStarLink3Panel: React.FC<{
                 </label>
                 <select
                   value={draft.channelDriver}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const nextDriver = e.target.value as Asl3ChannelDriver;
                     setDraft({
                       ...draft,
-                      channelDriver: e.target.value as Asl3ChannelDriver,
-                    })
-                  }
+                      channelDriver: nextDriver,
+                      duplexMode: isAddingNode
+                        ? nextDriver === 'USRP'
+                          ? 0
+                          : 1
+                        : draft.duplexMode,
+                    });
+                  }}
                   className="w-full h-10 px-3 text-sm font-mono bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
                 >
                   <option value="USRP">USRP (Cross-Mode / DVSwitch Bridge)</option>
@@ -1949,38 +1958,76 @@ export const AllStarLink3Panel: React.FC<{
         </div>
       )}
 
-      {/* TAB 4: GENERATED CONFIGS (rpt.conf / iax.conf / simpleusb.conf) */}
+      {/* TAB 4: GENERATED CONFIGS (rpt.d/<node#>.conf / rpt.conf / simpleusb.conf / iax.conf) */}
       {tab === 'files' && (
-        <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
-          {(
-            [
-              { key: 'rpt', file: 'rpt.conf', content: data.configs.rptConf },
-              { key: 'simpleusb', file: 'simpleusb.conf', content: data.configs.simpleUsbConf },
-              { key: 'iax', file: 'iax.conf', content: data.configs.iaxConf },
-            ] as const
-          ).map((doc) => (
-            <section
-              key={doc.key}
-              className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg overflow-hidden flex flex-col"
-            >
-              <div className="px-4 py-3 border-b border-slate-200 dark:border-[#1E2736] flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-mono font-semibold text-slate-900 dark:text-[#E6EDF3] truncate">
-                  <FileCode2 className="w-4 h-4 text-amber-500 shrink-0" />
-                  <span className="truncate">{doc.file}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => copyText(doc.key, doc.content)}
-                  className="text-xs font-medium text-slate-500 hover:text-amber-500 whitespace-nowrap cursor-pointer"
-                >
-                  {copiedKey === doc.key ? 'Copied' : 'Copy'}
-                </button>
+        <div className="space-y-6">
+          {data.configs.rptDFiles && Object.keys(data.configs.rptDFiles).length > 0 && (
+            <div className="space-y-3">
+              <div className="text-xs font-semibold text-slate-600 dark:text-[#9AA7B8]">
+                Modular Node Files (<span className="font-mono">/etc/asterisk/rpt.d/&lt;node#&gt;.conf</span>)
               </div>
-              <pre className="bg-[#090C11] text-slate-200 font-mono text-xs p-4 overflow-x-auto max-h-[540px] overflow-y-auto leading-relaxed flex-1">
-                {doc.content}
-              </pre>
-            </section>
-          ))}
+              <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+                {Object.entries(data.configs.rptDFiles).map(([filename, content]) => {
+                  const key = `rptd-${filename}`;
+                  return (
+                    <section
+                      key={key}
+                      className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg overflow-hidden flex flex-col"
+                    >
+                      <div className="px-4 py-3 border-b border-slate-200 dark:border-[#1E2736] flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-xs font-mono font-semibold text-slate-900 dark:text-[#E6EDF3] truncate">
+                          <FileCode2 className="w-4 h-4 text-amber-500 shrink-0" />
+                          <span className="truncate">/etc/asterisk/rpt.d/{filename}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => copyText(key, content)}
+                          className="text-xs font-medium text-slate-500 hover:text-amber-500 whitespace-nowrap cursor-pointer"
+                        >
+                          {copiedKey === key ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                      <pre className="bg-[#090C11] text-slate-200 font-mono text-xs p-4 overflow-x-auto max-h-[420px] overflow-y-auto leading-relaxed flex-1">
+                        {content}
+                      </pre>
+                    </section>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+            {(
+              [
+                { key: 'rpt', file: 'rpt.conf', content: data.configs.rptConf },
+                { key: 'simpleusb', file: 'simpleusb.conf', content: data.configs.simpleUsbConf },
+                { key: 'iax', file: 'iax.conf', content: data.configs.iaxConf },
+              ] as const
+            ).map((doc) => (
+              <section
+                key={doc.key}
+                className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg overflow-hidden flex flex-col"
+              >
+                <div className="px-4 py-3 border-b border-slate-200 dark:border-[#1E2736] flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-mono font-semibold text-slate-900 dark:text-[#E6EDF3] truncate">
+                    <FileCode2 className="w-4 h-4 text-amber-500 shrink-0" />
+                    <span className="truncate">{doc.file}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => copyText(doc.key, doc.content)}
+                    className="text-xs font-medium text-slate-500 hover:text-amber-500 whitespace-nowrap cursor-pointer"
+                  >
+                    {copiedKey === doc.key ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+                <pre className="bg-[#090C11] text-slate-200 font-mono text-xs p-4 overflow-x-auto max-h-[540px] overflow-y-auto leading-relaxed flex-1">
+                  {doc.content}
+                </pre>
+              </section>
+            ))}
+          </div>
         </div>
       )}
 

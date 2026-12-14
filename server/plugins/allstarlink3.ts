@@ -226,7 +226,7 @@ function getDefaultPluginConfig(): Asl3PluginConfig {
         nodeType: 'private',
         label: 'Local Private Bridge Node',
         channelDriver: 'USRP',
-        duplexMode: 1,
+        duplexMode: 0,
         telemetryMode: 'timed',
         allowConnections: true,
         startupMacro: '',
@@ -1067,9 +1067,12 @@ export async function scanUsbAudioDevices(pluginCfg?: Asl3PluginConfig): Promise
   };
 }
 
+const HOST_ASTERISK_DIR = '/etc/asterisk';
+const HOST_RPT_D_DIR = '/etc/asterisk/rpt.d';
 const HOST_SIMPLEUSB_CONF_PATH = '/etc/asterisk/simpleusb.conf';
 const HOST_RPT_CONF_PATH = '/etc/asterisk/rpt.conf';
 const HOST_IAX_CONF_PATH = '/etc/asterisk/iax.conf';
+const RPT_D_INCLUDE_DIRECTIVE = '#tryinclude rpt.d/*.conf';
 
 function normalizeStanzaNodeNumber(stanzaHeader: string): string | null {
   const clean = stanzaHeader.trim();
@@ -1402,12 +1405,80 @@ async function reloadAsteriskSimpleUsbAndRpt(): Promise<{ reloaded: boolean; out
   };
 }
 
+export function resolveConfinedRptDNodeFile(
+  nodeNumber: string,
+  baseDir: string = HOST_RPT_D_DIR
+): string {
+  if (!/^\d{4,7}$/.test(nodeNumber)) {
+    throw new Error(`Invalid ASL3 node number for rpt.d file: ${nodeNumber}`);
+  }
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedFile = path.resolve(resolvedBase, `${nodeNumber}.conf`);
+  if (!resolvedFile.startsWith(resolvedBase + path.sep)) {
+    throw new Error('Resolved rpt.d node path escaped target directory.');
+  }
+  return resolvedFile;
+}
+
+/**
+ * Ensures `#tryinclude rpt.d/*.conf` is present at the end of /etc/asterisk/rpt.conf
+ * without duplicating existing include directives or altering stock ASL3 stanzas.
+ */
+export function ensureRptDIncludeInText(existingText: string): {
+  nextText: string;
+  added: boolean;
+} {
+  const clean = existingText.replace(/\r\n/g, '\n');
+  const hasInclude = /^\s*#(?:try)?include\s+["']?(?:\/etc\/asterisk\/)?rpt\.d\/\*\.conf["']?(?:\s*;.*)?$/im.test(
+    clean
+  );
+  if (hasInclude) {
+    return { nextText: existingText, added: false };
+  }
+  const trimmed = clean.trimEnd();
+  const nextText = trimmed
+    ? `${trimmed}\n\n${RPT_D_INCLUDE_DIRECTIVE}\n`
+    : `; Managed by OverWatch Radio Console\n\n${RPT_D_INCLUDE_DIRECTIVE}\n`;
+  return { nextText, added: true };
+}
+
+function ensureHostRptDDirectory(): { ok: boolean; created: boolean; reason?: string } {
+  if (!fs.existsSync(HOST_ASTERISK_DIR)) {
+    return { ok: false, created: false, reason: `Directory ${HOST_ASTERISK_DIR} does not exist on this host.` };
+  }
+  if (fs.existsSync(HOST_RPT_D_DIR)) {
+    return { ok: true, created: false };
+  }
+  try {
+    fs.accessSync(HOST_ASTERISK_DIR, fs.constants.W_OK);
+    fs.mkdirSync(HOST_RPT_D_DIR, { mode: 0o2770 });
+    try {
+      const parentStat = fs.statSync(HOST_ASTERISK_DIR);
+      fs.chownSync(HOST_RPT_D_DIR, -1, parentStat.gid);
+    } catch {
+      // Ignore if unable to chgrp; setgid on /etc/asterisk handles group inheritance
+    }
+    try {
+      fs.chmodSync(HOST_RPT_D_DIR, 0o2770);
+    } catch {
+      // ignore
+    }
+    return { ok: true, created: true };
+  } catch (err) {
+    return {
+      ok: false,
+      created: false,
+      reason: err instanceof Error ? err.message : `Cannot create ${HOST_RPT_D_DIR}.`,
+    };
+  }
+}
+
 export function renderRptNodeStanzaLines(
   node: Asl3NodeEntry,
   fullCallsign: string,
-  dmrId: string
+  _dmrId?: string
 ): string[] {
-  let rxChannel = 'dahdi/pseudo';
+  let rxChannel = 'DAHDI/pseudo';
   if (node.channelDriver === 'USRP') {
     const port = node.usrpPort || 50001;
     rxChannel = `USRP/127.0.0.1:${port}:${port}`;
@@ -1420,17 +1491,12 @@ export function renderRptNodeStanzaLines(
     `[${node.nodeNumber}]`,
     `rxchannel = ${rxChannel}`,
     `duplex = ${node.duplexMode}`,
-    `idrecording = |iDE ${fullCallsign}`,
-    `idtalkover = |iDE ${fullCallsign}`,
-    `telemetry = ${node.telemetryMode}`,
+    `erxgain = -3`,
+    `etxgain = 3`,
     `context = radio`,
-    `callerid = "${fullCallsign}" <${dmrId}>`,
+    `callerid = "Repeater" <0000000000>`,
+    `idrecording = |i${fullCallsign}`,
     `accountcode = RADIO`,
-    `hangtime = 100`,
-    `althangtime = 4000`,
-    `totime = 170000`,
-    `idtime = 540000`,
-    `politeid = 30000`,
   ];
 
   if (node.startupMacro.trim().length > 0) {
@@ -1438,6 +1504,14 @@ export function renderRptNodeStanzaLines(
   } else {
     lines.push(`; startup_macro =`);
   }
+
+  // Standard ASL3 stanza inheritance
+  lines.push(`functions = functions`);
+  lines.push(`phone_functions = functions`);
+  lines.push(`link_functions = functions`);
+  lines.push(`telemetry = telemetry`);
+  lines.push(`morse = morse`);
+  lines.push(`wait_times = wait-times`);
 
   if (node.nodeType === 'public') {
     lines.push(`statpost_program = /usr/bin/wget,-q,--timeout=15,--tries=1,--output-document=/dev/null`);
@@ -1447,6 +1521,30 @@ export function renderRptNodeStanzaLines(
   }
 
   return lines;
+}
+
+/**
+ * Generates the standalone modular /etc/asterisk/rpt.d/<node#>.conf file content
+ * including the [<node#>] stanza and [nodes](+) local routing entry.
+ */
+export function renderModularRptDNodeFile(
+  node: Asl3NodeEntry,
+  fullCallsign: string,
+  iaxPort: number
+): string {
+  const headerLines = [
+    `; Managed by OverWatch Radio Console — Modular ASL3 Node Configuration`,
+    `; File: /etc/asterisk/rpt.d/${node.nodeNumber}.conf`,
+    ``,
+  ];
+  const stanzaLines = renderRptNodeStanzaLines(node, fullCallsign);
+  const nodesAppendLines = [
+    ``,
+    `[nodes](+)`,
+    `${node.nodeNumber} = radio@127.0.0.1:${iaxPort}/${node.nodeNumber},NONE`,
+    ``,
+  ];
+  return normalizeConfigHygiene([...headerLines, ...stanzaLines, ...nodesAppendLines].join('\n'));
 }
 
 /**
@@ -1606,6 +1704,7 @@ export function upsertIaxRegisterInText(
 interface HostAsteriskSyncSummary {
   action: 'provisioned' | 'removed' | 'updated' | 'none';
   hostFileUpdated: boolean;
+  rptDFile: string | null;
   rptConfUpdated: boolean;
   simpleUsbConfUpdated: boolean;
   iaxConfUpdated: boolean;
@@ -1621,31 +1720,60 @@ async function syncHostAsteriskOnSave(params: {
   dmrId: string;
   iaxPort: number;
 }): Promise<HostAsteriskSyncSummary> {
-  const { node, wasSimpleUsb, fullCallsign, dmrId, iaxPort } = params;
+  const { node, wasSimpleUsb, fullCallsign, iaxPort } = params;
   const isNowSimpleUsb = node.channelDriver === 'SimpleUSB';
   const notes: string[] = [];
   const permErrors: string[] = [];
 
+  let rptDWritten = false;
+  let rptDFile: string | null = null;
   let rptConfUpdated = false;
   let simpleUsbConfUpdated = false;
   let iaxConfUpdated = false;
 
-  // 1. Update /etc/asterisk/rpt.conf
-  if (fs.existsSync(path.dirname(HOST_RPT_CONF_PATH))) {
+  // 1. Ensure /etc/asterisk/rpt.d/ exists and write modular /etc/asterisk/rpt.d/<node#>.conf
+  if (fs.existsSync(HOST_ASTERISK_DIR)) {
+    const dirCheck = ensureHostRptDDirectory();
+    if (!dirCheck.ok) {
+      permErrors.push(`${HOST_RPT_D_DIR}: ${dirCheck.reason || 'Unable to create directory.'}`);
+    } else {
+      const targetNodeConf = resolveConfinedRptDNodeFile(node.nodeNumber, HOST_RPT_D_DIR);
+      const existedBefore = fs.existsSync(targetNodeConf);
+      const modularContent = renderModularRptDNodeFile(node, fullCallsign, iaxPort);
+      const rptDWrite = writeFileAtomicallyIfWritable(targetNodeConf, modularContent);
+      if (rptDWrite.ok) {
+        rptDWritten = true;
+        rptDFile = targetNodeConf;
+        notes.push(`${existedBefore ? 'Updated' : 'Created'} ${targetNodeConf}`);
+      } else if (rptDWrite.reason) {
+        permErrors.push(`${targetNodeConf}: ${rptDWrite.reason}`);
+      }
+    }
+
+    // 2. Ensure #tryinclude rpt.d/*.conf is appended to /etc/asterisk/rpt.conf
+    //    and migrate away any legacy inline [<node#>] stanza in rpt.conf to prevent duplicates
     const existingRpt = fs.existsSync(HOST_RPT_CONF_PATH)
       ? fs.readFileSync(HOST_RPT_CONF_PATH, 'utf-8')
-      : '; Managed by OverWatch Radio Console\n';
-    const rptRes = upsertRptNodeStanzaInText(existingRpt, node, fullCallsign, dmrId, iaxPort);
-    const rptWrite = writeFileAtomicallyIfWritable(HOST_RPT_CONF_PATH, rptRes.nextText);
-    if (rptWrite.ok) {
-      rptConfUpdated = true;
-      notes.push(`${rptRes.action === 'appended' ? 'Added' : 'Updated'} [${node.nodeNumber}] in ${HOST_RPT_CONF_PATH}`);
-    } else if (rptWrite.reason) {
-      permErrors.push(`${HOST_RPT_CONF_PATH}: ${rptWrite.reason}`);
+      : '; Managed by OverWatch Radio Console\n[nodes]\n';
+    const strippedLegacy = removeRptNodeStanzaFromText(existingRpt, node.nodeNumber);
+    const withInclude = ensureRptDIncludeInText(strippedLegacy.nextText);
+    if (strippedLegacy.removed || withInclude.added || !fs.existsSync(HOST_RPT_CONF_PATH)) {
+      const rptWrite = writeFileAtomicallyIfWritable(HOST_RPT_CONF_PATH, withInclude.nextText);
+      if (rptWrite.ok) {
+        rptConfUpdated = true;
+        if (withInclude.added) {
+          notes.push(`Appended "${RPT_D_INCLUDE_DIRECTIVE}" to ${HOST_RPT_CONF_PATH}`);
+        }
+        if (strippedLegacy.removed) {
+          notes.push(`Migrated legacy inline [${node.nodeNumber}] stanza out of ${HOST_RPT_CONF_PATH}`);
+        }
+      } else if (rptWrite.reason) {
+        permErrors.push(`${HOST_RPT_CONF_PATH}: ${rptWrite.reason}`);
+      }
     }
   }
 
-  // 2. Update or clean up /etc/asterisk/simpleusb.conf
+  // 3. Update or clean up /etc/asterisk/simpleusb.conf
   if (isNowSimpleUsb) {
     const existingSusb = fs.existsSync(HOST_SIMPLEUSB_CONF_PATH)
       ? fs.readFileSync(HOST_SIMPLEUSB_CONF_PATH, 'utf-8')
@@ -1659,7 +1787,7 @@ async function syncHostAsteriskOnSave(params: {
       notes.push(
         `${susbRes.action === 'appended' ? 'Provisioned' : 'Updated'} [${node.nodeNumber}] in ${HOST_SIMPLEUSB_CONF_PATH}`
       );
-    } else if (susbWrite.reason && fs.existsSync(path.dirname(HOST_SIMPLEUSB_CONF_PATH))) {
+    } else if (susbWrite.reason && fs.existsSync(HOST_ASTERISK_DIR)) {
       permErrors.push(`${HOST_SIMPLEUSB_CONF_PATH}: ${susbWrite.reason}`);
     }
   } else if (wasSimpleUsb && fs.existsSync(HOST_SIMPLEUSB_CONF_PATH)) {
@@ -1676,7 +1804,7 @@ async function syncHostAsteriskOnSave(params: {
     }
   }
 
-  // 3. Update /etc/asterisk/iax.conf registration for verified public nodes
+  // 4. Update /etc/asterisk/iax.conf registration for verified public nodes
   if (node.nodeType === 'public' && node.registrationPassword && fs.existsSync(HOST_IAX_CONF_PATH)) {
     const existingIax = fs.readFileSync(HOST_IAX_CONF_PATH, 'utf-8');
     const iaxRes = upsertIaxRegisterInText(existingIax, node.nodeNumber, node.registrationPassword);
@@ -1689,25 +1817,26 @@ async function syncHostAsteriskOnSave(params: {
     }
   }
 
-  const anyHostWritten = rptConfUpdated || simpleUsbConfUpdated || iaxConfUpdated;
+  const anyHostWritten = rptDWritten || rptConfUpdated || simpleUsbConfUpdated || iaxConfUpdated;
   const reloadRes = anyHostWritten
     ? await reloadAsteriskSimpleUsbAndRpt()
     : { reloaded: false, output: '' };
 
   const permissionWarning =
     permErrors.length > 0
-      ? `Could not write host Asterisk config (${permErrors.join('; ')}). Run "sudo bash /opt/overwatch/app/install.sh --update" once on your Debian 13 host to grant /etc/asterisk write permissions to overwatch-console.service.`
+      ? `Could not write host Asterisk config (${permErrors.join('; ')}). Run "sudo bash /opt/overwatch/app/install.sh --update" once on your Debian 13 host to grant /etc/asterisk and /etc/asterisk/rpt.d write permissions to overwatch-console.service.`
       : null;
 
   const detail = anyHostWritten
     ? `${notes.join('. ')}. ${reloadRes.output}`.trim()
     : permissionWarning ||
-      `Saved in OverWatch ASL3 instance config (/etc/asterisk not present on this host).`;
+      `Saved modular rpt.d/${node.nodeNumber}.conf in OverWatch ASL3 instance config (/etc/asterisk not present on this host).`;
 
   return {
     action: isNowSimpleUsb ? 'provisioned' : wasSimpleUsb ? 'removed' : 'updated',
     hostFileUpdated: anyHostWritten,
-    rptConfUpdated,
+    rptDFile,
+    rptConfUpdated: rptDWritten || rptConfUpdated,
     simpleUsbConfUpdated,
     iaxConfUpdated,
     reloaded: reloadRes.reloaded,
@@ -1723,10 +1852,28 @@ async function syncHostAsteriskOnDelete(
   const notes: string[] = [];
   const permErrors: string[] = [];
 
+  let rptDDeleted = false;
   let rptConfUpdated = false;
   let simpleUsbConfUpdated = false;
   let iaxConfUpdated = false;
 
+  // 1. Permanently delete /etc/asterisk/rpt.d/<node#>.conf if present
+  if (fs.existsSync(HOST_RPT_D_DIR)) {
+    const targetNodeConf = resolveConfinedRptDNodeFile(nodeNumber, HOST_RPT_D_DIR);
+    if (fs.existsSync(targetNodeConf)) {
+      try {
+        fs.unlinkSync(targetNodeConf);
+        rptDDeleted = true;
+        notes.push(`Deleted ${targetNodeConf}`);
+      } catch (err) {
+        permErrors.push(
+          `${targetNodeConf}: ${err instanceof Error ? err.message : 'Unable to delete file.'}`
+        );
+      }
+    }
+  }
+
+  // 2. Also remove any legacy inline [<node#>] stanza from /etc/asterisk/rpt.conf if present
   if (fs.existsSync(HOST_RPT_CONF_PATH)) {
     const existingRpt = fs.readFileSync(HOST_RPT_CONF_PATH, 'utf-8');
     const rptRes = removeRptNodeStanzaFromText(existingRpt, nodeNumber);
@@ -1734,14 +1881,15 @@ async function syncHostAsteriskOnDelete(
       const w = writeFileAtomicallyIfWritable(HOST_RPT_CONF_PATH, rptRes.nextText);
       if (w.ok) {
         rptConfUpdated = true;
-        notes.push(`Removed [${nodeNumber}] from ${HOST_RPT_CONF_PATH}`);
+        notes.push(`Removed legacy [${nodeNumber}] from ${HOST_RPT_CONF_PATH}`);
       } else if (w.reason) {
         permErrors.push(`${HOST_RPT_CONF_PATH}: ${w.reason}`);
       }
     }
   }
 
-  if (deletedNode.channelDriver === 'SimpleUSB' && fs.existsSync(HOST_SIMPLEUSB_CONF_PATH)) {
+  // 3. Remove matching [<node#>] stanza from /etc/asterisk/simpleusb.conf if present
+  if (fs.existsSync(HOST_SIMPLEUSB_CONF_PATH)) {
     const existingSusb = fs.readFileSync(HOST_SIMPLEUSB_CONF_PATH, 'utf-8');
     const cleanRes = removeSimpleUsbStanzaFromText(existingSusb, nodeNumber);
     if (cleanRes.removed) {
@@ -1755,6 +1903,7 @@ async function syncHostAsteriskOnDelete(
     }
   }
 
+  // 4. Remove register line from /etc/asterisk/iax.conf if present
   if (fs.existsSync(HOST_IAX_CONF_PATH)) {
     const existingIax = fs.readFileSync(HOST_IAX_CONF_PATH, 'utf-8');
     const iaxRes = removeIaxRegisterFromText(existingIax, nodeNumber);
@@ -1769,20 +1918,21 @@ async function syncHostAsteriskOnDelete(
     }
   }
 
-  const anyHostWritten = rptConfUpdated || simpleUsbConfUpdated || iaxConfUpdated;
+  const anyHostWritten = rptDDeleted || rptConfUpdated || simpleUsbConfUpdated || iaxConfUpdated;
   const reloadRes = anyHostWritten
     ? await reloadAsteriskSimpleUsbAndRpt()
     : { reloaded: false, output: '' };
 
   const permissionWarning =
     permErrors.length > 0
-      ? `Could not update host Asterisk config (${permErrors.join('; ')}). Run "sudo bash /opt/overwatch/app/install.sh --update" once on your Debian 13 host to grant /etc/asterisk write permissions.`
+      ? `Could not update host Asterisk config (${permErrors.join('; ')}). Run "sudo bash /opt/overwatch/app/install.sh --update" once on your Debian 13 host to grant /etc/asterisk and /etc/asterisk/rpt.d write permissions.`
       : null;
 
   return {
-    action: deletedNode.channelDriver === 'SimpleUSB' ? 'removed' : 'updated',
+    action: 'removed',
     hostFileUpdated: anyHostWritten,
-    rptConfUpdated,
+    rptDFile: null,
+    rptConfUpdated: rptDDeleted || rptConfUpdated,
     simpleUsbConfUpdated,
     iaxConfUpdated,
     reloaded: reloadRes.reloaded,
@@ -1799,7 +1949,7 @@ function generateAllConfigFiles(params: {
   pluginCfg: Asl3PluginConfig;
   iaxPort: number;
   slug: string;
-}): { rptConf: string; iaxConf: string; simpleUsbConf: string } {
+}): { rptConf: string; rptDFiles: Record<string, string>; iaxConf: string; simpleUsbConf: string } {
   const station = params.ctx.getStation();
   const { runtimeDir, canonicalDir } = systemdEngine.resolveConfinedInstanceDir(params.slug);
   const fullCallsign = `${station.callsign}${station.repeaterSuffix}`;
@@ -1807,9 +1957,16 @@ function generateAllConfigFiles(params: {
   const rptLines: string[] = [
     `; Generated by OverWatch Radio Console (allstarlink3 plugin)`,
     `; Instance Root: ${canonicalDir}`,
-    `; Managed Nodes: ${params.pluginCfg.nodes.map((n) => `${n.nodeNumber} (${n.nodeType})`).join(', ')}`,
+    `; Managed Modular Nodes (rpt.d/*.conf): ${params.pluginCfg.nodes.map((n) => `${n.nodeNumber} (${n.nodeType})`).join(', ')}`,
+    ``,
+    `[nodes]`,
+    `; Individual node routing entries are dynamically loaded via [nodes](+) in rpt.d/<node#>.conf`,
+    ``,
+    RPT_D_INCLUDE_DIRECTIVE,
     ``,
   ];
+
+  const rptDFiles: Record<string, string> = {};
 
   const simpleUsbLines: string[] = [
     `; Generated by OverWatch Radio Console (allstarlink3 plugin)`,
@@ -1822,56 +1979,14 @@ function generateAllConfigFiles(params: {
   let hasSimpleUsb = false;
 
   for (const node of params.pluginCfg.nodes) {
-    let rxChannel = 'dahdi/pseudo';
-    if (node.channelDriver === 'USRP') {
-      const port = node.usrpPort || 50001;
-      rxChannel = `USRP/127.0.0.1:${port}:${port}`;
-    } else if (node.channelDriver === 'SimpleUSB') {
-      rxChannel = `SimpleUSB/${node.nodeNumber}`;
-      hasSimpleUsb = true;
-    }
-
-    rptLines.push(`; --- ${node.label} (${node.nodeType.toUpperCase()} Node) ---`);
-    rptLines.push(`[${node.nodeNumber}]`);
-    rptLines.push(`rxchannel = ${rxChannel}`);
-    rptLines.push(`duplex = ${node.duplexMode}`);
-    rptLines.push(`idrecording = |iDE ${fullCallsign}`);
-    rptLines.push(`idtalkover = |iDE ${fullCallsign}`);
-    rptLines.push(`telemetry = ${node.telemetryMode}`);
-    rptLines.push(`context = radio`);
-    rptLines.push(`callerid = "${fullCallsign}" <${station.dmrId}>`);
-    rptLines.push(`accountcode = RADIO`);
-    rptLines.push(`hangtime = 100`);
-    rptLines.push(`althangtime = 4000`);
-    rptLines.push(`totime = 170000`);
-    rptLines.push(`idtime = 540000`);
-    rptLines.push(`politeid = 30000`);
-
-    if (node.startupMacro.trim().length > 0) {
-      rptLines.push(`startup_macro = ${node.startupMacro.trim()}`);
-    } else {
-      rptLines.push(`; startup_macro =`);
-    }
-
-    if (node.nodeType === 'public') {
-      rptLines.push(`statpost_program = /usr/bin/wget,-q,--timeout=15,--tries=1,--output-document=/dev/null`);
-      rptLines.push(`statpost_url = http://stats.allstarlink.org/uhandler`);
-    } else {
-      rptLines.push(`; Private node (1001-1999): AllStarLink registration & stats reporting disabled`);
-    }
-    rptLines.push(``);
+    rptDFiles[`${node.nodeNumber}.conf`] = renderModularRptDNodeFile(node, fullCallsign, params.iaxPort);
 
     if (node.channelDriver === 'SimpleUSB') {
+      hasSimpleUsb = true;
       simpleUsbLines.push(...renderSimpleUsbStanzaLines(node));
       simpleUsbLines.push(``);
     }
   }
-
-  rptLines.push(`[nodes]`);
-  for (const node of params.pluginCfg.nodes) {
-    rptLines.push(`${node.nodeNumber} = radio@127.0.0.1:${params.iaxPort}/${node.nodeNumber},NONE`);
-  }
-  rptLines.push(``);
 
   if (!hasSimpleUsb) {
     simpleUsbLines.push(`; No SimpleUSB nodes configured yet.`);
@@ -1957,7 +2072,30 @@ function generateAllConfigFiles(params: {
     fs.writeFileSync(outPath, content, { encoding: 'utf-8', mode: 0o640 });
   }
 
-  return { rptConf, iaxConf, simpleUsbConf };
+  // Write confined modular rpt.d/<node#>.conf files inside the instance directory and prune stale ones
+  const instanceRptD = path.resolve(runtimeDir, 'rpt.d');
+  if (!instanceRptD.startsWith(runtimeDir + path.sep)) {
+    throw new Error('Path confinement violation for instance rpt.d directory.');
+  }
+  fs.mkdirSync(instanceRptD, { recursive: true, mode: 0o750 });
+  const expectedNames = new Set(Object.keys(rptDFiles));
+  for (const existing of fs.readdirSync(instanceRptD)) {
+    if (existing.endsWith('.conf') && !expectedNames.has(existing)) {
+      const stalePath = path.resolve(instanceRptD, existing);
+      if (stalePath.startsWith(instanceRptD + path.sep)) {
+        fs.unlinkSync(stalePath);
+      }
+    }
+  }
+  for (const [filename, content] of Object.entries(rptDFiles)) {
+    const outPath = path.resolve(instanceRptD, filename);
+    if (!outPath.startsWith(instanceRptD + path.sep)) {
+      throw new Error(`Path confinement violation while writing rpt.d/${filename}.`);
+    }
+    fs.writeFileSync(outPath, content, { encoding: 'utf-8', mode: 0o640 });
+  }
+
+  return { rptConf, rptDFiles, iaxConf, simpleUsbConf };
 }
 
 function syncPluginRuntime(ctx: PluginRuntimeContext, pluginCfg: Asl3PluginConfig) {
@@ -2226,9 +2364,11 @@ export const allstarlink3Plugin: PluginManifest = {
         }
 
         const channelDriver = normalizeDriver(body.channelDriver);
-        const duplexMode = [0, 1, 2, 3, 4].includes(Number(body.duplexMode))
-          ? (Number(body.duplexMode) as Asl3NodeEntry['duplexMode'])
-          : 1;
+        const defaultDuplex: Asl3NodeEntry['duplexMode'] = channelDriver === 'USRP' ? 0 : 1;
+        const duplexMode =
+          body.duplexMode !== undefined && body.duplexMode !== null && [0, 1, 2, 3, 4].includes(Number(body.duplexMode))
+            ? (Number(body.duplexMode) as Asl3NodeEntry['duplexMode'])
+            : defaultDuplex;
         const telemetryMode = ['full', 'timed', 'minimal'].includes(body.telemetryMode)
           ? body.telemetryMode
           : 'timed';

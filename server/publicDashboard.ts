@@ -1,5 +1,6 @@
 import { execFile } from 'child_process';
 import fs from 'fs';
+import path from 'path';
 import { promisify } from 'util';
 import { store } from './store.ts';
 import type { Asl3LinkedNode, Asl3NodeEntry } from './plugins/allstarlink3.ts';
@@ -20,6 +21,7 @@ const ALLOWLISTED_EXTNODES_PATHS = [
 ] as const;
 
 const HOST_RPT_CONF_PATH = '/etc/asterisk/rpt.conf';
+const HOST_RPT_D_DIR = '/etc/asterisk/rpt.d';
 
 export interface NodelistRecord {
   nodeNumber: string;
@@ -380,58 +382,82 @@ export function parseRptLocalNodesOutput(output: string): string[] {
 }
 
 /**
- * Parses configured numeric node stanzas from /etc/asterisk/rpt.conf (read-only fallback).
+ * Parses configured numeric node stanzas from /etc/asterisk/rpt.conf and /etc/asterisk/rpt.d/*.conf
+ * (read-only fallback when Asterisk CLI is not active).
  */
 function parseLocalNodesFromHostRptConf(): { nodeNumber: string; channelDriver: string | null; duplexMode: number | null }[] {
-  if (!fs.existsSync(HOST_RPT_CONF_PATH)) return [];
-  try {
-    const text = fs.readFileSync(HOST_RPT_CONF_PATH, 'utf-8');
-    const lines = text.split(/\r?\n/);
-    const found: { nodeNumber: string; channelDriver: string | null; duplexMode: number | null }[] = [];
-    let current: { nodeNumber: string; channelDriver: string | null; duplexMode: number | null; hasRxChannel: boolean } | null = null;
-
-    const flush = () => {
-      if (current && current.hasRxChannel) {
-        found.push({
-          nodeNumber: current.nodeNumber,
-          channelDriver: current.channelDriver,
-          duplexMode: current.duplexMode,
-        });
-      }
-      current = null;
-    };
-
-    for (const raw of lines) {
-      const trimmed = raw.trim();
-      if (!trimmed || trimmed.startsWith(';')) continue;
-      const headerMatch = trimmed.match(/^\[([a-zA-Z0-9_-]{1,48})\]/);
-      if (headerMatch) {
-        flush();
-        if (/^\d{4,7}$/.test(headerMatch[1])) {
-          current = { nodeNumber: headerMatch[1], channelDriver: null, duplexMode: null, hasRxChannel: false };
-        }
-        continue;
-      }
-      if (!current) continue;
-      const rxMatch = trimmed.match(/^rxchannel\s*=\s*([^;\s]+)/i);
-      if (rxMatch) {
-        current.hasRxChannel = true;
-        const val = rxMatch[1];
-        if (/^SimpleUSB\//i.test(val)) current.channelDriver = 'SimpleUSB';
-        else if (/^USRP\//i.test(val)) current.channelDriver = 'USRP';
-        else if (/^dahdi\//i.test(val)) current.channelDriver = 'DAHDI/pseudo';
-        else current.channelDriver = val.split('/')[0].slice(0, 24);
-      }
-      const dupMatch = trimmed.match(/^duplex\s*=\s*(\d)/i);
-      if (dupMatch) {
-        current.duplexMode = Number.parseInt(dupMatch[1], 10);
-      }
-    }
-    flush();
-    return found;
-  } catch {
-    return [];
+  const filesToRead: string[] = [];
+  if (fs.existsSync(HOST_RPT_CONF_PATH)) {
+    filesToRead.push(HOST_RPT_CONF_PATH);
   }
+  if (fs.existsSync(HOST_RPT_D_DIR)) {
+    try {
+      const resolvedDir = path.resolve(HOST_RPT_D_DIR);
+      for (const name of fs.readdirSync(resolvedDir).sort()) {
+        if (!name.endsWith('.conf')) continue;
+        const full = path.resolve(resolvedDir, name);
+        if (full.startsWith(resolvedDir + path.sep)) {
+          filesToRead.push(full);
+        }
+      }
+    } catch {
+      // ignore unreadable rpt.d
+    }
+  }
+  if (filesToRead.length === 0) return [];
+
+  const foundMap = new Map<string, { nodeNumber: string; channelDriver: string | null; duplexMode: number | null }>();
+
+  for (const filePath of filesToRead) {
+    try {
+      const text = fs.readFileSync(filePath, 'utf-8');
+      const lines = text.split(/\r?\n/);
+      let current: { nodeNumber: string; channelDriver: string | null; duplexMode: number | null; hasRxChannel: boolean } | null = null;
+
+      const flush = () => {
+        if (current && current.hasRxChannel) {
+          foundMap.set(current.nodeNumber, {
+            nodeNumber: current.nodeNumber,
+            channelDriver: current.channelDriver,
+            duplexMode: current.duplexMode,
+          });
+        }
+        current = null;
+      };
+
+      for (const raw of lines) {
+        const trimmed = raw.trim();
+        if (!trimmed || trimmed.startsWith(';')) continue;
+        const headerMatch = trimmed.match(/^\[([a-zA-Z0-9_-]{1,48})\]/);
+        if (headerMatch) {
+          flush();
+          if (/^\d{4,7}$/.test(headerMatch[1])) {
+            current = { nodeNumber: headerMatch[1], channelDriver: null, duplexMode: null, hasRxChannel: false };
+          }
+          continue;
+        }
+        if (!current) continue;
+        const rxMatch = trimmed.match(/^rxchannel\s*=\s*([^;\s]+)/i);
+        if (rxMatch) {
+          current.hasRxChannel = true;
+          const val = rxMatch[1];
+          if (/^SimpleUSB\//i.test(val)) current.channelDriver = 'SimpleUSB';
+          else if (/^USRP\//i.test(val)) current.channelDriver = 'USRP';
+          else if (/^dahdi\//i.test(val)) current.channelDriver = 'DAHDI/pseudo';
+          else current.channelDriver = val.split('/')[0].slice(0, 24);
+        }
+        const dupMatch = trimmed.match(/^duplex\s*=\s*(\d)/i);
+        if (dupMatch) {
+          current.duplexMode = Number.parseInt(dupMatch[1], 10);
+        }
+      }
+      flush();
+    } catch {
+      // ignore unreadable file
+    }
+  }
+
+  return Array.from(foundMap.values());
 }
 
 // ============================================================================

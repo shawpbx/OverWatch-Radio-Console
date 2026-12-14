@@ -422,21 +422,50 @@ EOF
 }
 
 configure_asterisk_permissions() {
-  # Grant the least-privilege overwatch user group-write access to /etc/asterisk config files
-  # so ASL3 Node Configuration & SimpleUSB Tune can surgically update rpt.conf, simpleusb.conf, and iax.conf,
-  # while keeping the setgid bit so newly written/renamed files remain group-owned by asterisk (0660).
+  # Grant the least-privilege overwatch user group-write access to /etc/asterisk and /etc/asterisk/rpt.d
+  # so ASL3 Node Configuration & SimpleUSB Tune can manage modular rpt.d/<node#>.conf files,
+  # rpt.conf (#tryinclude rpt.d/*.conf), simpleusb.conf, and iax.conf, while keeping setgid so
+  # newly written/renamed files remain group-owned by asterisk (0660).
   if [[ -d /etc/asterisk ]]; then
     if getent group asterisk >/dev/null 2>&1; then
       usermod -aG asterisk "${SERVICE_USER}" || true
       chgrp asterisk /etc/asterisk || true
       chmod g+rwxs /etc/asterisk || true
+
+      # Ensure modular /etc/asterisk/rpt.d directory exists with asterisk:asterisk ownership & 2770 permissions
+      if [[ ! -d /etc/asterisk/rpt.d ]]; then
+        mkdir -p /etc/asterisk/rpt.d
+      fi
+      if id -u asterisk >/dev/null 2>&1; then
+        chown asterisk:asterisk /etc/asterisk/rpt.d || true
+      else
+        chgrp asterisk /etc/asterisk/rpt.d || true
+      fi
+      chmod 2770 /etc/asterisk/rpt.d || true
+
+      # Ensure /etc/asterisk/rpt.conf includes modular rpt.d/*.conf files
+      if [[ -f /etc/asterisk/rpt.conf ]]; then
+        if ! grep -qiE '^\s*#(try)?include\s+"?(/etc/asterisk/)?rpt\.d/\*\.conf"?' /etc/asterisk/rpt.conf; then
+          printf "\n#tryinclude rpt.d/*.conf\n" >> /etc/asterisk/rpt.conf
+          log_ok "Appended '#tryinclude rpt.d/*.conf' to /etc/asterisk/rpt.conf."
+        fi
+      fi
+
       for conf in /etc/asterisk/rpt.conf /etc/asterisk/simpleusb.conf /etc/asterisk/iax.conf; do
         if [[ -f "${conf}" ]]; then
           chgrp asterisk "${conf}" || true
           chmod g+rw "${conf}" || true
         fi
       done
-      log_ok "Configured asterisk group write + setgid access for /etc/asterisk/{rpt,simpleusb,iax}.conf."
+
+      shopt -s nullglob
+      for node_conf in /etc/asterisk/rpt.d/*.conf; do
+        chgrp asterisk "${node_conf}" || true
+        chmod g+rw "${node_conf}" || true
+      done
+      shopt -u nullglob
+
+      log_ok "Configured asterisk:asterisk ownership and group write access for /etc/asterisk and /etc/asterisk/rpt.d."
     else
       log_warn "Group 'asterisk' not found; skipping /etc/asterisk group ownership update."
     fi
