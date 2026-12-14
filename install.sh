@@ -450,16 +450,39 @@ install_caddy() {
   DEBIAN_FRONTEND=noninteractive apt-get install -y caddy
 
   local site_block
+  local host_ip
+  host_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  host_ip="${host_ip:-127.0.0.1}"
+
   if [[ -n "${CADDY_DOMAIN}" ]]; then
-    log_info "Configuring Caddy automatic HTTPS for domain: ${CADDY_DOMAIN}"
-    site_block="${CADDY_DOMAIN} {
+    # If caller passed an IPv4 address to --domain, use Caddy internal TLS instead of Let's Encrypt
+    if [[ "${CADDY_DOMAIN}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      log_info "Configuring Caddy HTTPS with local internal TLS for IP: ${CADDY_DOMAIN}"
+      site_block="http://${CADDY_DOMAIN} {
+    redir https://${CADDY_DOMAIN}{uri} permanent
+}
+
+https://${CADDY_DOMAIN}, https://127.0.0.1, https://localhost {
+    tls internal
     reverse_proxy 127.0.0.1:${APP_PORT} {
         flush_interval -1
     }
 }"
+    else
+      log_info "Configuring Caddy automatic HTTPS for domain: ${CADDY_DOMAIN}"
+      site_block="${CADDY_DOMAIN} {
+    reverse_proxy 127.0.0.1:${APP_PORT} {
+        flush_interval -1
+    }
+}"
+    fi
   else
-    log_info "Configuring Caddy LAN HTTPS with local internal TLS certificate (port 443)..."
-    site_block=":443 {
+    log_info "Configuring Caddy IP-only HTTPS with local internal TLS for ${host_ip} (port 443)..."
+    site_block="http://${host_ip} {
+    redir https://${host_ip}{uri} permanent
+}
+
+https://${host_ip}, https://127.0.0.1, https://localhost {
     tls internal
     reverse_proxy 127.0.0.1:${APP_PORT} {
         flush_interval -1
