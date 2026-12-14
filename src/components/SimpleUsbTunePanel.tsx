@@ -5,6 +5,8 @@ import {
   ChevronRight,
   Lightbulb,
   Loader2,
+  Pause,
+  Play,
   Radio,
   RefreshCw,
   RotateCcw,
@@ -127,7 +129,8 @@ export const SimpleUsbTunePanel: React.FC<SimpleUsbTunePanelProps> = ({
   const [liveParams, setLiveParams] = useState<SimpleUsbTuneParams | null>(null);
   const [savedParams, setSavedParams] = useState<SimpleUsbTuneParams | null>(null);
   const [telemetry, setTelemetry] = useState<SimpleUsbTelemetryFrame | null>(null);
-  const [streamTransport, setStreamTransport] = useState<'connecting' | 'websocket' | 'polling'>('connecting');
+  const [meterRunning, setMeterRunning] = useState<boolean>(true);
+  const [streamTransport, setStreamTransport] = useState<'paused' | 'connecting' | 'websocket' | 'polling'>('connecting');
   const [selectedPreset, setSelectedPreset] = useState<PresetKey>('shari');
   const [txTimeoutSec, setTxTimeoutSec] = useState<number>(120);
   const [confirmModal, setConfirmModal] = useState<ConfirmModalState>(null);
@@ -160,12 +163,18 @@ export const SimpleUsbTunePanel: React.FC<SimpleUsbTunePanelProps> = ({
     void loadStatus();
   }, [loadStatus]);
 
-  // Real-time WebSocket stream with automatic 200ms polling fallback, ONLY while this tab is mounted
+  // Real-time WebSocket stream with automatic 200ms polling fallback, ONLY while this tab is mounted & meterRunning is true
   useEffect(() => {
+    if (!meterRunning) {
+      setStreamTransport('paused');
+      return;
+    }
+
     let closedByUnmount = false;
     let ws: WebSocket | null = null;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
     let pollInFlight = false;
+    setStreamTransport('connecting');
 
     const startPollingFallback = () => {
       if (closedByUnmount || pollTimer) return;
@@ -261,10 +270,6 @@ export const SimpleUsbTunePanel: React.FC<SimpleUsbTunePanelProps> = ({
       window.removeEventListener('beforeunload', handleUnload);
       window.removeEventListener('pagehide', handleUnload);
       stopPolling();
-      for (const timer of Object.values(sliderTimersRef.current)) {
-        clearTimeout(timer);
-      }
-      sliderTimersRef.current = {};
       if (ws) {
         try {
           ws.close();
@@ -272,12 +277,32 @@ export const SimpleUsbTunePanel: React.FC<SimpleUsbTunePanelProps> = ({
           // ignore
         }
       }
-      // React unmount (tab switch / navigation away) TX safety interlock
+    };
+  }, [meterRunning]);
+
+  // Separate unmount-only TX safety interlock (does not fire when simply pausing/starting the RX meter)
+  useEffect(() => {
+    return () => {
+      for (const timer of Object.values(sliderTimersRef.current)) {
+        clearTimeout(timer);
+      }
+      sliderTimersRef.current = {};
       if (txActiveRef.current) {
         sendKeepaliveUnkey('Navigated away from SimpleUSB Tune panel');
       }
     };
   }, []);
+
+  const handleResetPeak = async () => {
+    try {
+      const frame = await apiRequest<SimpleUsbTelemetryFrame>('/api/plugins/simpleusb-tune/reset-peak', {
+        method: 'POST',
+      });
+      setTelemetry(frame);
+    } catch {
+      setTelemetry((prev) => (prev ? { ...prev, rxPeakPercent: 0 } : prev));
+    }
+  };
 
   const pushLiveParam = async (key: keyof SimpleUsbTuneParams, value: number | string) => {
     setError(null);
@@ -813,14 +838,23 @@ export const SimpleUsbTunePanel: React.FC<SimpleUsbTunePanelProps> = ({
 
       {/* LIVE RX AUDIO LEVEL METER (susb tune rxdisplay) WITH 3 kHz SWEET SPOT & 5 kHz CLIPPING MARKERS */}
       <section className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg p-5 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
             <Waves className="w-4 h-4 text-amber-500 shrink-0" />
             <h2 className="text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
               Live RX Audio Deviation Meter (<span className="font-mono">susb tune rxdisplay</span>)
             </h2>
+            <span
+              className={`text-[11px] font-mono ${
+                meterRunning
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-slate-500 dark:text-[#8B98A9]'
+              }`}
+            >
+              · {meterRunning ? (streamTransport === 'websocket' ? 'Live (WebSocket)' : streamTransport === 'polling' ? 'Live (200ms Poll)' : 'Connecting...') : 'Paused'}
+            </span>
           </div>
-          <div className="flex items-center gap-4 text-xs font-mono tabular-nums">
+          <div className="flex flex-wrap items-center gap-3 text-xs font-mono tabular-nums">
             <span className="text-slate-600 dark:text-slate-300">
               Current:{' '}
               <strong
@@ -838,6 +872,34 @@ export const SimpleUsbTunePanel: React.FC<SimpleUsbTunePanelProps> = ({
             <span className="text-slate-500 dark:text-[#8B98A9]">
               Peak: {((peakPct / 100) * 6).toFixed(2)} kHz
             </span>
+            <button
+              type="button"
+              onClick={() => void handleResetPeak()}
+              className="px-2.5 py-1 text-[11px] font-sans font-medium border border-slate-300 dark:border-[#243044] hover:bg-slate-100 dark:hover:bg-[#18202D] text-slate-700 dark:text-slate-200 rounded whitespace-nowrap cursor-pointer"
+            >
+              Reset Peak
+            </button>
+            <button
+              type="button"
+              onClick={() => setMeterRunning((v) => !v)}
+              className={`px-3 py-1 text-[11px] font-sans font-semibold rounded inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                meterRunning
+                  ? 'border border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400 hover:bg-amber-500/20'
+                  : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+              }`}
+            >
+              {meterRunning ? (
+                <>
+                  <Pause className="w-3 h-3" />
+                  <span>Pause Meter</span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-3 h-3" />
+                  <span>Start Live Meter</span>
+                </>
+              )}
+            </button>
           </div>
         </div>
 
@@ -890,8 +952,12 @@ export const SimpleUsbTunePanel: React.FC<SimpleUsbTunePanelProps> = ({
           </div>
         </div>
 
-        <div className="text-[11px] font-mono text-slate-500 dark:text-[#7B8899] bg-slate-50 dark:bg-[#090C11] border border-slate-200 dark:border-[#1E2736] rounded px-3 py-2 overflow-x-auto">
-          {telemetry.rxRawDisplay || 'Awaiting RX audio frames...'}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] font-mono text-slate-500 dark:text-[#7B8899] bg-slate-50 dark:bg-[#090C11] border border-slate-200 dark:border-[#1E2736] rounded px-3 py-2">
+          <span className="overflow-x-auto">
+            {meterRunning
+              ? telemetry.rxRawDisplay || 'Live stream active — key up a local FM radio on the node RX frequency and speak (or send a 1 kHz / 3 kHz tone).'
+              : 'Live meter paused. Click "Start Live Meter" to resume streaming susb tune rxdisplay.'}
+          </span>
         </div>
       </section>
 

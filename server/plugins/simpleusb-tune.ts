@@ -948,21 +948,35 @@ class SimpleUsbTuneRuntime {
     let rxRawDisplay = '';
     let mode: 'live-asterisk' | 'config-standby' = 'config-standby';
 
-    const [rxRes, menuRes] = await Promise.all([
+    let [rxRes, menuRes] = await Promise.all([
       runAsteriskRx('susb tune rxdisplay', 800),
       runAsteriskRx('susb tune menu-support 0', 800),
     ]);
 
+    // Fallback to chan_simpleusb menu-support subcommands if direct rxdisplay/status returned empty or unsupported
+    if (!rxRes.ok || !rxRes.stdout) {
+      const rxFallback = await runAsteriskRx('susb tune menu-support 2', 800);
+      if (rxFallback.ok && rxFallback.stdout) {
+        rxRes = rxFallback;
+      }
+    }
+    if (!menuRes.ok || !menuRes.stdout) {
+      const menuFallback = await runAsteriskRx('susb tune menu-support v', 800);
+      if (menuFallback.ok && menuFallback.stdout) {
+        menuRes = menuFallback;
+      }
+    }
+
     if (rxRes.ok || menuRes.ok) {
       this.asteriskLive = true;
       mode = 'live-asterisk';
-      if (rxRes.ok) {
+      if (rxRes.ok && rxRes.stdout) {
         const parsedRx = parseRxDisplayOutput(rxRes.stdout);
         rxLevelPercent = parsedRx.levelPercent;
         rxEstimatedKhz = parsedRx.estimatedKhz;
         rxRawDisplay = parsedRx.rawLine;
       }
-      if (menuRes.ok) {
+      if (menuRes.ok && menuRes.stdout) {
         const sigs = parseHardwareSignals(menuRes.stdout);
         cos = sigs.cos;
         ctcss = sigs.ctcss;
@@ -1005,6 +1019,11 @@ class SimpleUsbTuneRuntime {
       txToneExpiresAt: this.txToneExpiresAtMs ? new Date(this.txToneExpiresAtMs).toISOString() : null,
       timestamp: new Date(now).toISOString(),
     };
+  }
+
+  resetPeak(): void {
+    this.peakPercent = 0;
+    this.peakUpdatedAt = 0;
   }
 
   private broadcast(frame: SimpleUsbTelemetryFrame): void {
@@ -1215,6 +1234,13 @@ export const simpleUsbTunePlugin: PluginManifest = {
     router.post('/revert', async (_req, res) => {
       const result = await simpleUsbTuneRuntime.revertToSaved();
       res.json(result);
+    });
+
+    // POST /api/plugins/simpleusb-tune/reset-peak
+    router.post('/reset-peak', async (_req, res) => {
+      simpleUsbTuneRuntime.resetPeak();
+      const frame = await simpleUsbTuneRuntime.collectTelemetryFrame();
+      res.json(frame);
     });
 
     // POST /api/plugins/simpleusb-tune/save
