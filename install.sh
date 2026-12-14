@@ -238,6 +238,7 @@ install_nodejs() {
     cat >/etc/apt/sources.list.d/nodesource.list <<'EOF'
 deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main
 EOF
+    chmod 0644 /etc/apt/sources.list.d/nodesource.list
     apt-get update -y
     apt-get install -y nodejs
     log_ok "Installed Node.js $(node -v) and npm $(npm -v)."
@@ -426,6 +427,7 @@ RestrictRealtime=true
 [Install]
 WantedBy=multi-user.target
 EOF
+  chmod 0644 "/etc/systemd/system/${SERVICE_NAME}.service"
 
   systemctl daemon-reload
   systemctl enable --now "${SERVICE_NAME}.service"
@@ -454,15 +456,16 @@ install_caddy() {
   host_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
   host_ip="${host_ip:-127.0.0.1}"
 
+  local port80_busy=0
+  if ss -tln 2>/dev/null | grep -qE '(:80\s|\[::\]:80\s)'; then
+    port80_busy=1
+  fi
+
   if [[ -n "${CADDY_DOMAIN}" ]]; then
     # If caller passed an IPv4 address to --domain, use Caddy internal TLS instead of Let's Encrypt
     if [[ "${CADDY_DOMAIN}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
       log_info "Configuring Caddy HTTPS with local internal TLS for IP: ${CADDY_DOMAIN}"
-      site_block="http://${CADDY_DOMAIN} {
-    redir https://${CADDY_DOMAIN}{uri} permanent
-}
-
-https://${CADDY_DOMAIN}, https://127.0.0.1, https://localhost {
+      site_block="https://${CADDY_DOMAIN}, https://127.0.0.1, https://localhost {
     tls internal
     reverse_proxy 127.0.0.1:${APP_PORT} {
         flush_interval -1
@@ -478,11 +481,7 @@ https://${CADDY_DOMAIN}, https://127.0.0.1, https://localhost {
     fi
   else
     log_info "Configuring Caddy IP-only HTTPS with local internal TLS for ${host_ip} (port 443)..."
-    site_block="http://${host_ip} {
-    redir https://${host_ip}{uri} permanent
-}
-
-https://${host_ip}, https://127.0.0.1, https://localhost {
+    site_block="https://${host_ip}, https://127.0.0.1, https://localhost {
     tls internal
     reverse_proxy 127.0.0.1:${APP_PORT} {
         flush_interval -1
@@ -492,20 +491,33 @@ https://${host_ip}, https://127.0.0.1, https://localhost {
 
   install -d -m 0755 /etc/caddy/conf.d
   printf "%s\n" "${site_block}" >/etc/caddy/conf.d/overwatch.caddy
+  chmod 0644 /etc/caddy/conf.d/overwatch.caddy
 
   if ! grep -q "import /etc/caddy/conf.d/\*.caddy" /etc/caddy/Caddyfile 2>/dev/null; then
     if [[ -f /etc/caddy/Caddyfile ]]; then
       cp /etc/caddy/Caddyfile "/etc/caddy/Caddyfile.bak.$(date +%Y%m%d%H%M%S)"
     fi
-    cat >/etc/caddy/Caddyfile <<'EOF'
+    if [[ "${port80_busy}" -eq 1 && ( -z "${CADDY_DOMAIN}" || "${CADDY_DOMAIN}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ) ]]; then
+      log_warn "Port 80 is already in use; disabling Caddy HTTP->HTTPS redirects and binding HTTPS on port 443 only."
+      cat >/etc/caddy/Caddyfile <<'EOF'
+# Managed by OverWatch Radio Console installer
+{
+    auto_https disable_redirects
+}
+import /etc/caddy/conf.d/*.caddy
+EOF
+    else
+      cat >/etc/caddy/Caddyfile <<'EOF'
 # Managed by OverWatch Radio Console installer
 import /etc/caddy/conf.d/*.caddy
 EOF
+    fi
   fi
+  chmod 0644 /etc/caddy/Caddyfile
 
   caddy validate --config /etc/caddy/Caddyfile
-  systemctl enable --now caddy
-  systemctl reload caddy
+  systemctl enable caddy
+  systemctl restart caddy
   log_ok "Caddy HTTPS reverse proxy is active."
 }
 

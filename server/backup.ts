@@ -40,6 +40,24 @@ function computeChecksum(data: OverWatchBackupSnapshot['data']): string {
   return crypto.createHash('sha256').update(JSON.stringify(data)).digest('hex');
 }
 
+function redactPluginSecrets(
+  states: Record<string, Record<string, unknown>>
+): Record<string, Record<string, unknown>> {
+  const cloned = JSON.parse(JSON.stringify(states)) as Record<string, Record<string, unknown>>;
+  const asl = cloned.allstarlink3;
+  if (asl && Array.isArray(asl.nodes)) {
+    asl.nodes = asl.nodes.map((node) => {
+      if (node && typeof node === 'object') {
+        const copy = { ...(node as Record<string, unknown>) };
+        delete copy.registrationPassword;
+        return copy;
+      }
+      return node;
+    });
+  }
+  return cloned;
+}
+
 export function exportSnapshot(): OverWatchBackupSnapshot {
   const state = store.get();
   const data: OverWatchBackupSnapshot['data'] = {
@@ -48,7 +66,7 @@ export function exportSnapshot(): OverWatchBackupSnapshot {
     portPools: state.portPools,
     portLeases: state.portLeases,
     plugins: state.plugins,
-    pluginStates: pluginRegistry.exportAllPluginStates(),
+    pluginStates: redactPluginSecrets(pluginRegistry.exportAllPluginStates()),
     instances: state.instances,
     jobs: state.jobs,
   };
@@ -95,6 +113,22 @@ export async function importSnapshot(raw: unknown): Promise<{
   }
 
   const current = store.get();
+  // Preserve existing ASL3 node registration passwords if snapshot omitted them
+  const existingPasswords = new Map<string, string>();
+  const existingStates = pluginRegistry.exportAllPluginStates();
+  const existingAslNodes = (
+    existingStates.allstarlink3 as
+      | { nodes?: Array<{ nodeNumber?: string; registrationPassword?: string }> }
+      | undefined
+  )?.nodes;
+  if (Array.isArray(existingAslNodes)) {
+    for (const n of existingAslNodes) {
+      if (n.nodeNumber && n.registrationPassword) {
+        existingPasswords.set(n.nodeNumber, n.registrationPassword);
+      }
+    }
+  }
+
   const nextState: OverWatchPersistedState = {
     ...current,
     // Never overwrite existing admin auth credentials from a backup file
@@ -112,7 +146,22 @@ export async function importSnapshot(raw: unknown): Promise<{
   store.replaceState(nextState);
 
   if (d.pluginStates && typeof d.pluginStates === 'object') {
-    pluginRegistry.importAllPluginStates(d.pluginStates);
+    const importedStates = JSON.parse(JSON.stringify(d.pluginStates)) as Record<string, Record<string, unknown>>;
+    const aslState = importedStates.allstarlink3;
+    if (aslState && Array.isArray(aslState.nodes)) {
+      aslState.nodes = aslState.nodes.map((node) => {
+        if (node && typeof node === 'object') {
+          const entry = node as Record<string, unknown>;
+          const nodeNum = typeof entry.nodeNumber === 'string' ? entry.nodeNumber : '';
+          if (!entry.registrationPassword && nodeNum && existingPasswords.has(nodeNum)) {
+            entry.registrationPassword = existingPasswords.get(nodeNum);
+          }
+          return entry;
+        }
+        return node;
+      });
+    }
+    pluginRegistry.importAllPluginStates(importedStates);
   }
 
   await pluginRegistry.resyncAfterRestore();

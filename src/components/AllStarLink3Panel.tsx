@@ -3,7 +3,10 @@ import {
   CheckCircle2,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   FileCode2,
+  KeyRound,
   Link2,
   Loader2,
   Plus,
@@ -53,6 +56,7 @@ interface Asl3NodeEntry {
   startupMacro: string;
   usrpPort: number | null;
   simpleUsb: SimpleUsbSettings;
+  hasRegistrationPassword?: boolean;
   registrationVerified?: boolean;
   registrationSummary?: string;
 }
@@ -84,6 +88,8 @@ interface NodeValidationResult {
   nodeNumber: string;
   valid: boolean;
   nodeType: 'private' | 'public' | 'invalid';
+  authVerified: boolean;
+  passwordRequired: boolean;
   registerServerReachable: boolean;
   registeredOnServer: boolean;
   iaxPort: number | null;
@@ -172,6 +178,15 @@ function makeBlankSimpleUsb(presetDef: SimpleUsbPresetDef, preset: SimpleUsbPres
   };
 }
 
+function classifyClientNode(raw: string): 'private' | 'public' | 'invalid' {
+  const clean = raw.trim();
+  if (!/^\d{4,7}$/.test(clean)) return 'invalid';
+  const n = Number.parseInt(clean, 10);
+  if (n >= 1001 && n <= 1999) return 'private';
+  if (n >= 2000 && n <= 9999999) return 'public';
+  return 'invalid';
+}
+
 export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }> = ({
   onRefreshCore,
 }) => {
@@ -181,10 +196,13 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
   // Multi-node editor state
   const [isAddingNode, setIsAddingNode] = useState(false);
   const [draft, setDraft] = useState<Asl3NodeEntry | null>(null);
+  const [registrationPassword, setRegistrationPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [nodelistInterval, setNodelistInterval] = useState('30');
   const [validation, setValidation] = useState<NodeValidationResult | null>(null);
+  const [validatedCredentialKey, setValidatedCredentialKey] = useState<string>('');
   const [validatingNode, setValidatingNode] = useState(false);
-  const lastValidatedRef = useRef<string>('');
+  const lastPrivateAutoCheckRef = useRef<string>('');
 
   // Links & DTMF state
   const [selectedLocalNode, setSelectedLocalNode] = useState('');
@@ -211,7 +229,14 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
         setDraft({ ...found, simpleUsb: { ...found.simpleUsb } });
         setSelectedLocalNode(found.nodeNumber);
         setIsAddingNode(false);
-        lastValidatedRef.current = found.nodeNumber;
+        setRegistrationPassword('');
+        setShowPassword(false);
+        lastPrivateAutoCheckRef.current = found.nodeNumber;
+        if (found.nodeType === 'private' || (found.registrationVerified && found.hasRegistrationPassword)) {
+          setValidatedCredentialKey(`${found.nodeNumber}:__stored__`);
+        } else {
+          setValidatedCredentialKey('');
+        }
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load AllStarLink 3 status.');
@@ -222,65 +247,115 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
     void loadStatus();
   }, [loadStatus]);
 
-  const validateNodeNumber = useCallback(async (rawNode: string) => {
-    const clean = rawNode.trim();
-    if (!/^\d{4,7}$/.test(clean)) {
-      setValidation({
-        nodeNumber: clean,
-        valid: false,
-        nodeType: 'invalid',
-        registerServerReachable: false,
-        registeredOnServer: false,
-        iaxPort: null,
-        resolvedIps: [],
-        statsFound: false,
-        detail: 'Node number must be 1001–1999 (Private) or 2000+ (Public).',
-      });
-      return;
-    }
+  const validateNodeCredentials = useCallback(
+    async (rawNode: string, rawPass: string, allowStoredPassword = false) => {
+      const clean = rawNode.trim();
+      const cleanPass = rawPass.trim();
+      const kind = classifyClientNode(clean);
 
-    lastValidatedRef.current = clean;
-    setValidatingNode(true);
-    try {
-      const res = await apiRequest<NodeValidationResult>(
-        `/api/plugins/allstarlink3/validate-node?node=${encodeURIComponent(clean)}`
-      );
-      setValidation(res);
-      setDraft((prev) =>
-        prev
-          ? {
-              ...prev,
-              nodeType: res.nodeType === 'private' ? 'private' : 'public',
-            }
-          : prev
-      );
-    } catch (err) {
-      setValidation({
-        nodeNumber: clean,
-        valid: false,
-        nodeType: 'invalid',
-        registerServerReachable: false,
-        registeredOnServer: false,
-        iaxPort: null,
-        resolvedIps: [],
-        statsFound: false,
-        detail: err instanceof Error ? err.message : 'Node validation failed.',
-      });
-    } finally {
-      setValidatingNode(false);
-    }
-  }, []);
+      if (kind === 'invalid') {
+        setValidatedCredentialKey('');
+        setValidation({
+          nodeNumber: clean,
+          valid: false,
+          nodeType: 'invalid',
+          authVerified: false,
+          passwordRequired: false,
+          registerServerReachable: false,
+          registeredOnServer: false,
+          iaxPort: null,
+          resolvedIps: [],
+          statsFound: false,
+          detail: 'Node number must be 1001–1999 (Private) or 2000+ (Public).',
+        });
+        return;
+      }
 
-  // Automatic range & register.allstarlink.org validation when node number changes
+      if (kind === 'public' && !cleanPass && !allowStoredPassword) {
+        setValidatedCredentialKey('');
+        setValidation({
+          nodeNumber: clean,
+          valid: false,
+          nodeType: 'public',
+          authVerified: false,
+          passwordRequired: true,
+          registerServerReachable: false,
+          registeredOnServer: false,
+          iaxPort: 4569,
+          resolvedIps: [],
+          statsFound: false,
+          detail: `Enter the register.allstarlink.org registration password for public node ${clean}, then click Validate.`,
+        });
+        return;
+      }
+
+      setValidatingNode(true);
+      setError(null);
+      try {
+        const res = await apiRequest<NodeValidationResult>('/api/plugins/allstarlink3/validate-node', {
+          method: 'POST',
+          body: {
+            nodeNumber: clean,
+            password: cleanPass,
+            useStoredPassword: allowStoredPassword && !cleanPass,
+          },
+        });
+        setValidation(res);
+        setDraft((prev) =>
+          prev
+            ? {
+                ...prev,
+                nodeType: res.nodeType === 'private' ? 'private' : 'public',
+              }
+            : prev
+        );
+        if (res.valid && res.authVerified) {
+          const credKey =
+            res.nodeType === 'private'
+              ? `${clean}:__private__`
+              : `${clean}:${cleanPass || '__stored__'}`;
+          setValidatedCredentialKey(credKey);
+        } else {
+          setValidatedCredentialKey('');
+        }
+      } catch (err) {
+        setValidatedCredentialKey('');
+        setValidation({
+          nodeNumber: clean,
+          valid: false,
+          nodeType: kind,
+          authVerified: false,
+          passwordRequired: kind === 'public',
+          registerServerReachable: false,
+          registeredOnServer: false,
+          iaxPort: kind === 'public' ? 4569 : null,
+          resolvedIps: [],
+          statsFound: false,
+          detail: err instanceof Error ? err.message : 'Node validation failed.',
+        });
+      } finally {
+        setValidatingNode(false);
+      }
+    },
+    []
+  );
+
+  // Auto-update node type & auto-validate private nodes (1001-1999); public nodes require explicit password validation
   useEffect(() => {
     if (!draft) return;
     const clean = draft.nodeNumber.trim();
-    if (clean.length < 4 || clean === lastValidatedRef.current) return;
-    const timer = setTimeout(() => {
-      void validateNodeNumber(clean);
-    }, 550);
-    return () => clearTimeout(timer);
-  }, [draft?.nodeNumber, validateNodeNumber]);
+    const kind = classifyClientNode(clean);
+    if (kind === 'private' && clean !== lastPrivateAutoCheckRef.current) {
+      lastPrivateAutoCheckRef.current = clean;
+      const timer = setTimeout(() => {
+        void validateNodeCredentials(clean, '', false);
+      }, 300);
+      return () => clearTimeout(timer);
+    }
+    if (kind === 'public' && draft.nodeType !== 'public') {
+      setDraft((prev) => (prev ? { ...prev, nodeType: 'public' } : prev));
+    }
+  }, [draft?.nodeNumber, draft?.nodeType, validateNodeCredentials]);
 
   const copyText = async (key: string, text: string) => {
     try {
@@ -297,7 +372,10 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
     setError(null);
     setNotice(null);
     setValidation(null);
-    lastValidatedRef.current = '';
+    setValidatedCredentialKey('');
+    setRegistrationPassword('');
+    setShowPassword(false);
+    lastPrivateAutoCheckRef.current = '';
     setIsAddingNode(true);
     setDraft({
       nodeNumber: '',
@@ -310,6 +388,8 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
       startupMacro: '',
       usrpPort: null,
       simpleUsb: makeBlankSimpleUsb(data.presets.cm108, 'cm108'),
+      hasRegistrationPassword: false,
+      registrationVerified: false,
     });
   };
 
@@ -317,18 +397,25 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
     setError(null);
     setNotice(null);
     setIsAddingNode(false);
+    setRegistrationPassword('');
+    setShowPassword(false);
     setDraft({ ...node, simpleUsb: { ...node.simpleUsb } });
     setSelectedLocalNode(node.nodeNumber);
-    lastValidatedRef.current = node.nodeNumber;
+    lastPrivateAutoCheckRef.current = node.nodeNumber;
+    const isPreVerified =
+      node.nodeType === 'private' || Boolean(node.registrationVerified && node.hasRegistrationPassword);
+    setValidatedCredentialKey(isPreVerified ? `${node.nodeNumber}:__stored__` : '');
     setValidation(
       node.registrationSummary
         ? {
             nodeNumber: node.nodeNumber,
-            valid: true,
+            valid: isPreVerified,
             nodeType: node.nodeType,
+            authVerified: isPreVerified,
+            passwordRequired: node.nodeType === 'public',
             registerServerReachable: node.nodeType === 'public',
             registeredOnServer: Boolean(node.registrationVerified),
-            iaxPort: null,
+            iaxPort: node.nodeType === 'public' ? 4569 : null,
             resolvedIps: [],
             statsFound: Boolean(node.registrationVerified),
             detail: node.registrationSummary,
@@ -382,6 +469,32 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
   const handleSaveNode = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!draft) return;
+
+    const kind = classifyClientNode(draft.nodeNumber);
+    if (kind === 'invalid') {
+      setError('Node number must be 1001–1999 (Private) or 2000+ (Public).');
+      return;
+    }
+
+    if (kind === 'public') {
+      const expectedKey = `${draft.nodeNumber.trim()}:${registrationPassword.trim() || '__stored__'}`;
+      const hasValidated =
+        validation?.valid === true &&
+        validation?.authVerified === true &&
+        validatedCredentialKey === expectedKey;
+      const canUseExisting =
+        !isAddingNode &&
+        Boolean(draft.hasRegistrationPassword && draft.registrationVerified) &&
+        registrationPassword.trim().length === 0;
+
+      if (!hasValidated && !canUseExisting) {
+        setError(
+          'Public nodes (2000+) cannot be added or saved until the node number and registration password pass validation against register.allstarlink.org.'
+        );
+        return;
+      }
+    }
+
     setBusy('save-node');
     setError(null);
     setNotice(null);
@@ -392,7 +505,10 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
         validation: NodeValidationResult;
       }>('/api/plugins/allstarlink3/nodes', {
         method: 'POST',
-        body: draft,
+        body: {
+          ...draft,
+          registrationPassword: registrationPassword.trim() || undefined,
+        },
       });
 
       // Also persist nodelist interval if edited
@@ -404,6 +520,8 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
         },
       });
 
+      setRegistrationPassword('');
+      setShowPassword(false);
       setValidation(res.validation);
       await loadStatus(res.node.nodeNumber);
       await onRefreshCore();
@@ -755,82 +873,158 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
               )}
             </div>
 
-            {/* Node Number + Auto Range & register.allstarlink.org Validation */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  Node Number (1001–1999 Private · 2000+ Public)
-                </label>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    required
-                    pattern="\d{4,7}"
-                    value={draft.nodeNumber}
-                    readOnly={!isAddingNode}
-                    onChange={(e) =>
-                      setDraft({
-                        ...draft,
-                        nodeNumber: e.target.value.replace(/\D/g, '').slice(0, 7),
-                      })
-                    }
-                    placeholder="e.g. 1999 or 55553"
-                    className={`w-full h-10 px-3 text-sm font-mono tabular-nums bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md ${
-                      !isAddingNode ? 'opacity-75 cursor-not-allowed' : ''
-                    }`}
-                  />
-                  <button
-                    type="button"
-                    disabled={validatingNode || draft.nodeNumber.length < 4}
-                    onClick={() => void validateNodeNumber(draft.nodeNumber)}
-                    className="px-3 h-10 border border-slate-300 dark:border-[#243044] hover:bg-slate-100 dark:hover:bg-[#18202D] disabled:opacity-50 text-xs font-medium rounded-md flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    {validatingNode ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <ShieldCheck className="w-3.5 h-3.5" />
-                    )}
-                    <span>Validate</span>
-                  </button>
+            {/* Node Number + Label + Public Registration Password & register.allstarlink.org Validation */}
+            {(() => {
+              const draftKind = classifyClientNode(draft.nodeNumber);
+              const showPasswordField = draftKind === 'public' || (isAddingNode && draft.nodeNumber.trim().length < 4);
+              const hasStoredValid = !isAddingNode && Boolean(draft.hasRegistrationPassword && draft.registrationVerified);
+              return (
+                <div className="space-y-4">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                        Node Number (1001–1999 Private · 2000+ Public)
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        pattern="\d{4,7}"
+                        value={draft.nodeNumber}
+                        readOnly={!isAddingNode}
+                        onChange={(e) => {
+                          const nextNum = e.target.value.replace(/\D/g, '').slice(0, 7);
+                          const nextKind = classifyClientNode(nextNum);
+                          setValidatedCredentialKey('');
+                          setValidation(null);
+                          setDraft({
+                            ...draft,
+                            nodeNumber: nextNum,
+                            nodeType: nextKind === 'private' ? 'private' : 'public',
+                          });
+                        }}
+                        placeholder="e.g. 1999 or 55553"
+                        className={`w-full h-10 px-3 text-sm font-mono tabular-nums bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md ${
+                          !isAddingNode ? 'opacity-75 cursor-not-allowed' : ''
+                        }`}
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                        Node Label / Description
+                      </label>
+                      <input
+                        type="text"
+                        value={draft.label}
+                        onChange={(e) => setDraft({ ...draft, label: e.target.value })}
+                        placeholder="2m Repeater / SHARI Hotspot / USRP Bridge"
+                        maxLength={64}
+                        className="w-full h-10 px-3 text-sm bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
+                      />
+                    </div>
+                  </div>
+
+                  {showPasswordField && (
+                    <div className="p-4 rounded-md border border-slate-200 dark:border-[#1E2736] bg-slate-50 dark:bg-[#0B0F17] space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-[#E6EDF3]">
+                          <KeyRound className="w-3.5 h-3.5 text-amber-500" />
+                          <span>Registration Password (register.allstarlink.org)</span>
+                        </label>
+                        {hasStoredValid && !registrationPassword && (
+                          <span className="text-[11px] font-mono text-emerald-600 dark:text-emerald-400">
+                            Verified password stored on host
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <div className="relative flex-1">
+                          <input
+                            type={showPassword ? 'text' : 'password'}
+                            autoComplete="new-password"
+                            required={draftKind === 'public' && !hasStoredValid}
+                            value={registrationPassword}
+                            onChange={(e) => {
+                              setRegistrationPassword(e.target.value);
+                              setValidatedCredentialKey('');
+                              if (validation?.nodeType === 'public') {
+                                setValidation(null);
+                              }
+                            }}
+                            placeholder={
+                              hasStoredValid
+                                ? 'Leave blank to keep stored password, or enter new password to re-validate'
+                                : 'Enter AllStarLink portal node password'
+                            }
+                            maxLength={128}
+                            className="w-full h-10 pl-3 pr-10 text-sm font-mono bg-white dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowPassword((prev) => !prev)}
+                            aria-label={showPassword ? 'Hide password' : 'Show password'}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                          >
+                            {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={
+                            validatingNode ||
+                            draftKind !== 'public' ||
+                            (!registrationPassword.trim() && !hasStoredValid)
+                          }
+                          onClick={() =>
+                            void validateNodeCredentials(
+                              draft.nodeNumber,
+                              registrationPassword,
+                              hasStoredValid
+                            )
+                          }
+                          className="px-4 h-10 bg-slate-900 dark:bg-[#1A2434] hover:bg-slate-800 dark:hover:bg-[#233046] border border-slate-700 dark:border-[#2E3D56] disabled:opacity-50 text-white text-xs font-semibold rounded-md flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          {validatingNode ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <ShieldCheck className="w-3.5 h-3.5 text-amber-400" />
+                          )}
+                          <span>{validatingNode ? 'Validating...' : 'Validate with AllStarLink'}</span>
+                        </button>
+                      </div>
+
+                      <p className="text-[11px] text-slate-500 dark:text-[#8B98A9]">
+                        Tests your node number and password live against{' '}
+                        <span className="font-mono">register.allstarlink.org:4569</span> (IAX2 MD5 challenge-response).
+                        Public nodes (2000+) cannot be added unless validation succeeds.
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Live Validation Output */}
+                  {validation && (
+                    <div
+                      className={`p-3 rounded-md border text-xs font-mono flex items-start gap-2.5 ${
+                        !validation.valid || (validation.nodeType === 'public' && !validation.authVerified)
+                          ? 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                          : validation.nodeType === 'private'
+                          ? 'border-slate-300 dark:border-[#243044] bg-slate-50 dark:bg-[#0B0F17] text-slate-700 dark:text-slate-300'
+                          : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                      }`}
+                    >
+                      {validation.valid && validation.authVerified ? (
+                        <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                      ) : (
+                        <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      )}
+                      <span>{validation.detail}</span>
+                    </div>
+                  )}
                 </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  Node Label / Description
-                </label>
-                <input
-                  type="text"
-                  value={draft.label}
-                  onChange={(e) => setDraft({ ...draft, label: e.target.value })}
-                  placeholder="2m Repeater / SHARI Hotspot / USRP Bridge"
-                  maxLength={64}
-                  className="w-full h-10 px-3 text-sm bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
-                />
-              </div>
-            </div>
-
-            {/* Live Validation Output */}
-            {validation && (
-              <div
-                className={`p-3 rounded-md border text-xs font-mono flex items-start gap-2.5 ${
-                  !validation.valid
-                    ? 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400'
-                    : validation.nodeType === 'private'
-                    ? 'border-slate-300 dark:border-[#243044] bg-slate-50 dark:bg-[#0B0F17] text-slate-700 dark:text-slate-300'
-                    : validation.registeredOnServer
-                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-                    : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400'
-                }`}
-              >
-                {validation.valid ? (
-                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-                ) : (
-                  <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                )}
-                <span>{validation.detail}</span>
-              </div>
-            )}
+              );
+            })()}
 
             {/* Core Node Settings: RX Channel Driver, Duplex, Telemetry, Startup Macro */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1136,28 +1330,63 @@ export const AllStarLink3Panel: React.FC<{ onRefreshCore: () => Promise<void> }>
               </div>
             )}
 
-            <div className="pt-4 border-t border-slate-200 dark:border-[#1E2736] flex items-center justify-between gap-4">
-              <div className="text-xs font-mono text-slate-500 dark:text-[#8B98A9]">
-                {draft.nodeType === 'private'
-                  ? 'Mode: Private Node (local only)'
-                  : 'Mode: Public Node (register.allstarlink.org)'}
-              </div>
+            {(() => {
+              const draftKind = classifyClientNode(draft.nodeNumber);
+              const expectedKey = `${draft.nodeNumber.trim()}:${registrationPassword.trim() || '__stored__'}`;
+              const publicValidated =
+                validation?.valid === true &&
+                validation?.authVerified === true &&
+                validatedCredentialKey === expectedKey;
+              const existingVerifiedUnchanged =
+                !isAddingNode &&
+                draftKind === 'public' &&
+                Boolean(draft.hasRegistrationPassword && draft.registrationVerified) &&
+                registrationPassword.trim().length === 0;
+              const submitBlocked =
+                busy !== null ||
+                validatingNode ||
+                draftKind === 'invalid' ||
+                (draftKind === 'public' && !publicValidated && !existingVerifiedUnchanged);
 
-              <button
-                type="submit"
-                disabled={busy !== null}
-                className="px-4 py-2 bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-semibold text-xs rounded-md flex items-center gap-2 whitespace-nowrap cursor-pointer"
-              >
-                <Save className="w-3.5 h-3.5" />
-                <span>
-                  {busy === 'save-node'
-                    ? 'Saving Node...'
-                    : isAddingNode
-                    ? 'Create Node & Generate Configs'
-                    : 'Save Node & Regenerate Configs'}
-                </span>
-              </button>
-            </div>
+              return (
+                <div className="pt-4 border-t border-slate-200 dark:border-[#1E2736] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="text-xs font-mono">
+                    {draftKind === 'private' ? (
+                      <span className="text-slate-500 dark:text-[#8B98A9]">
+                        Mode: Private Node (local only — no registration required)
+                      </span>
+                    ) : draftKind === 'public' && (publicValidated || existingVerifiedUnchanged) ? (
+                      <span className="text-emerald-600 dark:text-emerald-400">
+                        Mode: Public Node · register.allstarlink.org verified
+                      </span>
+                    ) : draftKind === 'public' ? (
+                      <span className="text-amber-600 dark:text-amber-400">
+                        Validation required: pass register.allstarlink.org test to enable save
+                      </span>
+                    ) : (
+                      <span className="text-slate-500 dark:text-[#8B98A9]">
+                        Enter a valid node number (1001–1999 or 2000+)
+                      </span>
+                    )}
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={submitBlocked}
+                    className="px-4 py-2 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-semibold text-xs rounded-md flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>
+                      {busy === 'save-node'
+                        ? 'Saving Node...'
+                        : isAddingNode
+                        ? 'Create Node & Generate Configs'
+                        : 'Save Node & Regenerate Configs'}
+                    </span>
+                  </button>
+                </div>
+              );
+            })()}
           </form>
         </div>
       )}

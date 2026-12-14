@@ -1,4 +1,6 @@
 import { execFile } from 'child_process';
+import crypto from 'crypto';
+import dgram from 'dgram';
 import dns from 'dns/promises';
 import express from 'express';
 import fs from 'fs';
@@ -99,6 +101,8 @@ export interface Asl3NodeEntry {
   startupMacro: string;
   usrpPort: number | null;
   simpleUsb: SimpleUsbSettings;
+  registrationPassword?: string;
+  hasRegistrationPassword?: boolean;
   registrationVerified?: boolean;
   registrationSummary?: string;
 }
@@ -131,6 +135,8 @@ export interface NodeValidationResult {
   nodeNumber: string;
   valid: boolean;
   nodeType: 'private' | 'public' | 'invalid';
+  authVerified: boolean;
+  passwordRequired: boolean;
   registerServerReachable: boolean;
   registeredOnServer: boolean;
   iaxPort: number | null;
@@ -352,6 +358,10 @@ function readPluginConfig(ctx: PluginRuntimeContext): Asl3PluginConfig {
       startupMacro: typeof n.startupMacro === 'string' ? n.startupMacro.trim().slice(0, 64) : '',
       usrpPort: typeof n.usrpPort === 'number' ? n.usrpPort : null,
       simpleUsb: sanitizeSimpleUsb(n.simpleUsb),
+      registrationPassword:
+        typeof n.registrationPassword === 'string' && n.registrationPassword.length > 0
+          ? n.registrationPassword
+          : undefined,
       registrationVerified: Boolean(n.registrationVerified),
       registrationSummary: typeof n.registrationSummary === 'string' ? n.registrationSummary : undefined,
     });
@@ -367,6 +377,21 @@ function readPluginConfig(ctx: PluginRuntimeContext): Asl3PluginConfig {
     activeNodeNumber,
     nodelistRefreshMinutes,
     nodes: finalNodes,
+  };
+}
+
+function toPublicNodeEntry(node: Asl3NodeEntry): Asl3NodeEntry {
+  const { registrationPassword, ...rest } = node;
+  return {
+    ...rest,
+    hasRegistrationPassword: Boolean(registrationPassword && registrationPassword.length > 0),
+  };
+}
+
+function toPublicPluginConfig(cfg: Asl3PluginConfig): Asl3PluginConfig {
+  return {
+    ...cfg,
+    nodes: cfg.nodes.map(toPublicNodeEntry),
   };
 }
 
@@ -513,12 +538,260 @@ async function collectHostPreflight(): Promise<Asl3HostPreflight> {
   };
 }
 
+function parseIax2Ies(buf: Buffer): Record<number, Buffer> {
+  const ies: Record<number, Buffer> = {};
+  let offset = 12;
+  while (offset + 2 <= buf.length) {
+    const id = buf.readUInt8(offset);
+    const len = buf.readUInt8(offset + 1);
+    offset += 2;
+    if (offset + len > buf.length) break;
+    ies[id] = buf.subarray(offset, offset + len);
+    offset += len;
+  }
+  return ies;
+}
+
+function buildIax2FullFrame(params: {
+  srcCall: number;
+  dstCall: number;
+  timestamp: number;
+  oSeqNo: number;
+  iSeqNo: number;
+  subclass: number;
+  ies?: Buffer[];
+}): Buffer {
+  const hdr = Buffer.alloc(12);
+  hdr.writeUInt16BE(0x8000 | (params.srcCall & 0x7fff), 0);
+  hdr.writeUInt16BE(params.dstCall & 0x7fff, 2);
+  hdr.writeUInt32BE(params.timestamp >>> 0, 4);
+  hdr.writeUInt8(params.oSeqNo & 0xff, 8);
+  hdr.writeUInt8(params.iSeqNo & 0xff, 9);
+  hdr.writeUInt8(0x06, 10); // AST_FRAME_IAX
+  hdr.writeUInt8(params.subclass & 0xff, 11);
+  return params.ies && params.ies.length > 0 ? Buffer.concat([hdr, ...params.ies]) : hdr;
+}
+
+function makeIax2Ie(id: number, payload: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([id & 0xff, payload.length & 0xff]), payload]);
+}
+
+function validatePasswordFormat(password: string): string | null {
+  if (password.length < 1 || password.length > 128) {
+    return 'Registration password must be between 1 and 128 characters.';
+  }
+  if (/[\r\n\0\s;@]/.test(password)) {
+    return 'Registration password cannot contain whitespace, semicolons, @, or control characters.';
+  }
+  return null;
+}
+
+async function attemptIax2RegistrationOnIp(
+  serverIp: string,
+  nodeNumber: string,
+  password: string
+): Promise<{
+  reachable: boolean;
+  authenticated: boolean;
+  rejected: boolean;
+  cause: string | null;
+  serverIp: string;
+}> {
+  const IAX_PORT = 4569;
+  const SUB_ACK = 0x04;
+  const SUB_REGREQ = 0x0d;
+  const SUB_REGAUTH = 0x0e;
+  const SUB_REGACK = 0x0f;
+  const SUB_REGREJ = 0x10;
+
+  const IE_USERNAME = 0x06;
+  const IE_AUTHMETHODS = 0x0e;
+  const IE_CHALLENGE = 0x0f;
+  const IE_MD5_RESULT = 0x10;
+  const IE_REFRESH = 0x13;
+  const IE_CAUSE = 0x16;
+  const IE_CAUSECODE = 0x2a;
+
+  const sock = dgram.createSocket('udp4');
+  const srcCall = 1024 + crypto.randomInt(0, 28000);
+  const startedAt = Date.now();
+  let reachable = false;
+  let challengeSent = false;
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result: {
+      reachable: boolean;
+      authenticated: boolean;
+      rejected: boolean;
+      cause: string | null;
+      serverIp: string;
+    }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        sock.close();
+      } catch {
+        // ignore
+      }
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      finish({
+        reachable,
+        authenticated: false,
+        rejected: false,
+        cause: reachable
+          ? 'Timed out waiting for final registration reply from register.allstarlink.org.'
+          : 'No UDP 4569 response from register.allstarlink.org (check firewall/outbound UDP 4569).',
+        serverIp,
+      });
+    }, 3800);
+
+    sock.on('error', (err) => {
+      finish({
+        reachable,
+        authenticated: false,
+        rejected: false,
+        cause: `UDP socket error contacting register.allstarlink.org: ${err.message}`,
+        serverIp,
+      });
+    });
+
+    sock.on('message', (msg, rinfo) => {
+      if (rinfo.address !== serverIp || msg.length < 12) return;
+      const isFullFrame = (msg.readUInt16BE(0) & 0x8000) !== 0;
+      const frameType = msg.readUInt8(10);
+      if (!isFullFrame || frameType !== 0x06) return;
+
+      const dstCall = msg.readUInt16BE(2) & 0x7fff;
+      if (dstCall !== srcCall) return;
+
+      reachable = true;
+      const srvCall = msg.readUInt16BE(0) & 0x7fff;
+      const srvTimestamp = msg.readUInt32BE(4);
+      const srvOseq = msg.readUInt8(8);
+      const subclass = msg.readUInt8(11);
+      const ies = parseIax2Ies(msg);
+
+      if (subclass === SUB_REGAUTH && !challengeSent) {
+        challengeSent = true;
+        const methods =
+          ies[IE_AUTHMETHODS] && ies[IE_AUTHMETHODS].length >= 2
+            ? ies[IE_AUTHMETHODS].readUInt16BE(0)
+            : 0x0002;
+        const challenge = ies[IE_CHALLENGE] ? ies[IE_CHALLENGE].toString('ascii') : '';
+        const iesToSend: Buffer[] = [makeIax2Ie(IE_USERNAME, Buffer.from(nodeNumber, 'ascii'))];
+
+        if ((methods & 0x0002) !== 0 && challenge.length > 0) {
+          // Standard RFC 5456 IAX2 MD5 challenge-response
+          const md5Hex = crypto.createHash('md5').update(challenge + password).digest('hex');
+          iesToSend.push(makeIax2Ie(IE_MD5_RESULT, Buffer.from(md5Hex, 'ascii')));
+        } else {
+          finish({
+            reachable: true,
+            authenticated: false,
+            rejected: true,
+            cause: 'register.allstarlink.org did not offer MD5 challenge authentication.',
+            serverIp,
+          });
+          return;
+        }
+        iesToSend.push(makeIax2Ie(IE_REFRESH, Buffer.from([0x00, 0x3c])));
+
+        const authReply = buildIax2FullFrame({
+          srcCall,
+          dstCall: srvCall,
+          timestamp: Date.now() - startedAt,
+          oSeqNo: 1,
+          iSeqNo: (srvOseq + 1) & 0xff,
+          subclass: SUB_REGREQ,
+          ies: iesToSend,
+        });
+        sock.send(authReply, IAX_PORT, serverIp);
+        return;
+      }
+
+      if (subclass === SUB_REGACK) {
+        const ack = buildIax2FullFrame({
+          srcCall,
+          dstCall: srvCall,
+          timestamp: srvTimestamp,
+          oSeqNo: challengeSent ? 2 : 1,
+          iSeqNo: (srvOseq + 1) & 0xff,
+          subclass: SUB_ACK,
+        });
+        sock.send(ack, IAX_PORT, serverIp, () => {
+          finish({
+            reachable: true,
+            authenticated: true,
+            rejected: false,
+            cause: null,
+            serverIp,
+          });
+        });
+        return;
+      }
+
+      if (subclass === SUB_REGREJ) {
+        const causeText = ies[IE_CAUSE] ? ies[IE_CAUSE].toString('utf-8').trim() : '';
+        const causeCode =
+          ies[IE_CAUSECODE] && ies[IE_CAUSECODE].length >= 1 ? ies[IE_CAUSECODE].readUInt8(0) : null;
+        const ack = buildIax2FullFrame({
+          srcCall,
+          dstCall: srvCall,
+          timestamp: srvTimestamp,
+          oSeqNo: challengeSent ? 2 : 1,
+          iSeqNo: (srvOseq + 1) & 0xff,
+          subclass: SUB_ACK,
+        });
+        const causeDesc = causeText
+          ? causeCode !== null
+            ? `${causeText} (cause ${causeCode})`
+            : causeText
+          : causeCode !== null
+          ? `Registration refused (IAX2 REGREJ, cause ${causeCode})`
+          : 'Registration refused (IAX2 REGREJ)';
+
+        sock.send(ack, IAX_PORT, serverIp, () => {
+          finish({
+            reachable: true,
+            authenticated: false,
+            rejected: true,
+            cause: causeDesc,
+            serverIp,
+          });
+        });
+      }
+    });
+
+    const initialReq = buildIax2FullFrame({
+      srcCall,
+      dstCall: 0,
+      timestamp: 0,
+      oSeqNo: 0,
+      iSeqNo: 0,
+      subclass: SUB_REGREQ,
+      ies: [
+        makeIax2Ie(IE_USERNAME, Buffer.from(nodeNumber, 'ascii')),
+        makeIax2Ie(IE_REFRESH, Buffer.from([0x00, 0x3c])),
+      ],
+    });
+    sock.send(initialReq, IAX_PORT, serverIp);
+  });
+}
+
 /**
- * Validates an AllStarLink node number:
- * - 1001–1999: Private node (local only, no registration reporting).
- * - 2000+: Public node validated against register.allstarlink.org + AllStarLink DNS/Stats.
+ * Validates an AllStarLink node number and (for Public nodes 2000+) authenticates
+ * the node number + registration password directly against register.allstarlink.org:4569
+ * using the RFC 5456 IAX2 MD5 REGREQ/REGAUTH/REGACK handshake.
  */
-export async function validateAslNodeNumber(rawNode: string): Promise<NodeValidationResult> {
+export async function validateAslNodeNumber(
+  rawNode: string,
+  rawPassword?: string
+): Promise<NodeValidationResult> {
   const nodeNumber = rawNode.trim();
   const kind = classifyNodeNumber(nodeNumber);
 
@@ -527,6 +800,8 @@ export async function validateAslNodeNumber(rawNode: string): Promise<NodeValida
       nodeNumber,
       valid: false,
       nodeType: 'invalid',
+      authVerified: false,
+      passwordRequired: false,
       registerServerReachable: false,
       registeredOnServer: false,
       iaxPort: null,
@@ -541,6 +816,8 @@ export async function validateAslNodeNumber(rawNode: string): Promise<NodeValida
       nodeNumber,
       valid: true,
       nodeType: 'private',
+      authVerified: true,
+      passwordRequired: false,
       registerServerReachable: false,
       registeredOnServer: false,
       iaxPort: null,
@@ -550,82 +827,146 @@ export async function validateAslNodeNumber(rawNode: string): Promise<NodeValida
     };
   }
 
-  // Public Node (2000+): verify register.allstarlink.org + DNS registration + stats.allstarlink.org
-  let registerServerReachable = false;
-  let resolvedIps: string[] = [];
-  let iaxPort: number | null = null;
+  // Public Node (2000+): password + live IAX2 authentication against register.allstarlink.org is mandatory
+  const password = typeof rawPassword === 'string' ? rawPassword.trim() : '';
+  if (!password) {
+    return {
+      nodeNumber,
+      valid: false,
+      nodeType: 'public',
+      authVerified: false,
+      passwordRequired: true,
+      registerServerReachable: false,
+      registeredOnServer: false,
+      iaxPort: 4569,
+      resolvedIps: [],
+      statsFound: false,
+      detail: `Public node ${nodeNumber} requires your AllStarLink registration password and must pass validation against register.allstarlink.org before it can be added.`,
+    };
+  }
+
+  const pwdFormatError = validatePasswordFormat(password);
+  if (pwdFormatError) {
+    return {
+      nodeNumber,
+      valid: false,
+      nodeType: 'public',
+      authVerified: false,
+      passwordRequired: true,
+      registerServerReachable: false,
+      registeredOnServer: false,
+      iaxPort: 4569,
+      resolvedIps: [],
+      statsFound: false,
+      detail: pwdFormatError,
+    };
+  }
+
+  let regIps: string[] = [];
+  try {
+    regIps = await dns.resolve4('register.allstarlink.org');
+  } catch {
+    regIps = [];
+  }
+
+  if (regIps.length === 0) {
+    return {
+      nodeNumber,
+      valid: false,
+      nodeType: 'public',
+      authVerified: false,
+      passwordRequired: true,
+      registerServerReachable: false,
+      registeredOnServer: false,
+      iaxPort: 4569,
+      resolvedIps: [],
+      statsFound: false,
+      detail: `Unable to resolve register.allstarlink.org via DNS. Public node ${nodeNumber} cannot be added until validation succeeds.`,
+    };
+  }
+
+  // Run IAX2 MD5 registration handshake (try up to 2 resolved register.allstarlink.org IPs if UDP times out)
+  let iaxResult: {
+    reachable: boolean;
+    authenticated: boolean;
+    rejected: boolean;
+    cause: string | null;
+    serverIp: string;
+  } = {
+    reachable: false,
+    authenticated: false,
+    rejected: false,
+    cause: 'No response from register.allstarlink.org.',
+    serverIp: regIps[0],
+  };
+
+  for (const ip of regIps.slice(0, 2)) {
+    iaxResult = await attemptIax2RegistrationOnIp(ip, nodeNumber, password);
+    if (iaxResult.authenticated || iaxResult.rejected) {
+      break;
+    }
+  }
+
+  // Supplemental stats check (informational only; IAX2 REGACK is authoritative)
   let statsFound = false;
-
-  try {
-    const regIps = await dns.resolve4('register.allstarlink.org');
-    registerServerReachable = regIps.length > 0;
-  } catch {
-    registerServerReachable = false;
-  }
-
-  const nodeHost = `${nodeNumber}.nodes.allstarlink.org`;
-  try {
-    resolvedIps = await dns.resolve4(nodeHost);
-  } catch {
-    resolvedIps = [];
-  }
-
-  try {
-    const srv = await dns.resolveSrv(`_iax._udp.${nodeHost}`);
-    if (srv.length > 0) {
-      iaxPort = srv[0].port;
-    }
-  } catch {
-    iaxPort = null;
-  }
-
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 4500);
+  if (iaxResult.authenticated) {
     try {
-      const resp = await fetch(`https://stats.allstarlink.org/api/stats/${encodeURIComponent(nodeNumber)}`, {
-        headers: {
-          'User-Agent': 'OverWatchRadioConsole/1.0 (amateur-radio-console)',
-          Accept: 'application/json',
-        },
-        signal: controller.signal,
-      });
-      if (resp.ok) {
-        const json = (await resp.json()) as { stats?: { node?: number } };
-        if (json?.stats?.node && String(json.stats.node) === nodeNumber) {
-          statsFound = true;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 3000);
+      try {
+        const resp = await fetch(`https://stats.allstarlink.org/api/stats/${encodeURIComponent(nodeNumber)}`, {
+          headers: {
+            'User-Agent': 'OverWatchRadioConsole/1.0 (amateur-radio-console)',
+            Accept: 'application/json',
+          },
+          signal: controller.signal,
+        });
+        if (resp.ok) {
+          const json = (await resp.json()) as { stats?: { node?: number } };
+          if (json?.stats?.node && String(json.stats.node) === nodeNumber) {
+            statsFound = true;
+          }
         }
+      } finally {
+        clearTimeout(timer);
       }
-    } finally {
-      clearTimeout(timer);
+    } catch {
+      statsFound = false;
     }
-  } catch {
-    statsFound = false;
   }
 
-  const registeredOnServer = resolvedIps.length > 0 || iaxPort !== null || statsFound;
-
-  let detail: string;
-  if (registeredOnServer) {
-    detail = `Verified public node ${nodeNumber} via register.allstarlink.org (${
-      resolvedIps[0] ? `endpoint ${resolvedIps[0]}` : 'stats record active'
-    }${iaxPort ? ` · IAX2 UDP ${iaxPort}` : ''}).`;
-  } else if (registerServerReachable) {
-    detail = `register.allstarlink.org is reachable, but public node ${nodeNumber} is not currently registered/online in the AllStarLink directory (normal if this is a newly issued node before first boot).`;
-  } else {
-    detail = `Unable to reach register.allstarlink.org from this host to verify public node ${nodeNumber}.`;
+  if (iaxResult.authenticated) {
+    return {
+      nodeNumber,
+      valid: true,
+      nodeType: 'public',
+      authVerified: true,
+      passwordRequired: true,
+      registerServerReachable: true,
+      registeredOnServer: true,
+      iaxPort: 4569,
+      resolvedIps: [iaxResult.serverIp],
+      statsFound,
+      detail: `Registration validated! register.allstarlink.org (${iaxResult.serverIp}:4569) accepted node ${nodeNumber} credentials (IAX2 REGACK).`,
+    };
   }
+
+  const failureDetail = iaxResult.rejected
+    ? `Validation failed at register.allstarlink.org (${iaxResult.serverIp}): invalid node number or password — ${iaxResult.cause || 'REGREJ'}.`
+    : `Validation failed: ${iaxResult.cause || 'Unable to verify credentials with register.allstarlink.org:4569.'}`;
 
   return {
     nodeNumber,
-    valid: true,
+    valid: false,
     nodeType: 'public',
-    registerServerReachable,
-    registeredOnServer,
-    iaxPort,
-    resolvedIps,
-    statsFound,
-    detail,
+    authVerified: false,
+    passwordRequired: true,
+    registerServerReachable: iaxResult.reachable,
+    registeredOnServer: false,
+    iaxPort: 4569,
+    resolvedIps: regIps,
+    statsFound: false,
+    detail: failureDetail,
   };
 }
 
@@ -825,7 +1166,7 @@ function generateAllConfigFiles(params: {
   }
 
   const publicNodes = params.pluginCfg.nodes.filter((n) => n.nodeType === 'public');
-  const iaxLines: string[] = [
+  const iaxHeaderLines: string[] = [
     `; Generated by OverWatch Radio Console (allstarlink3 plugin)`,
     `[general]`,
     `bindport = ${params.iaxPort}`,
@@ -850,33 +1191,47 @@ function generateAllConfigFiles(params: {
     ``,
   ];
 
+  const iaxDiskRegLines: string[] = [];
+  const iaxMaskedRegLines: string[] = [];
+
   if (publicNodes.length > 0) {
-    iaxLines.push(`; Public Node Registration Stanzas (configure secret in /etc/asterisk/iax.conf or ASL3 portal)`);
+    iaxDiskRegLines.push(`; Verified Public Node Registration Stanzas (register.allstarlink.org)`);
+    iaxMaskedRegLines.push(`; Verified Public Node Registration Stanzas (passwords masked in WebUI preview)`);
     for (const n of publicNodes) {
-      iaxLines.push(`; register => ${n.nodeNumber}:<NODE_PASSWORD>@register.allstarlink.org`);
+      if (n.registrationPassword) {
+        iaxDiskRegLines.push(`register => ${n.nodeNumber}:${n.registrationPassword}@register.allstarlink.org`);
+        iaxMaskedRegLines.push(`register => ${n.nodeNumber}:********@register.allstarlink.org`);
+      } else {
+        iaxDiskRegLines.push(`; register => ${n.nodeNumber}:<NODE_PASSWORD>@register.allstarlink.org`);
+        iaxMaskedRegLines.push(`; register => ${n.nodeNumber}:<NODE_PASSWORD>@register.allstarlink.org`);
+      }
     }
-    iaxLines.push(``);
+    iaxDiskRegLines.push(``);
+    iaxMaskedRegLines.push(``);
   } else {
-    iaxLines.push(`; Private nodes only (1001-1999) — external register.allstarlink.org registration disabled`);
-    iaxLines.push(``);
+    iaxDiskRegLines.push(`; Private nodes only (1001-1999) — external register.allstarlink.org registration disabled`);
+    iaxDiskRegLines.push(``);
+    iaxMaskedRegLines.push(`; Private nodes only (1001-1999) — external register.allstarlink.org registration disabled`);
+    iaxMaskedRegLines.push(``);
   }
 
-  iaxLines.push(
+  const iaxFooterLines: string[] = [
     `[radio]`,
     `type = user`,
     `context = radio-secure`,
     `codecpriority = host`,
     `transfer = no`,
-    ``
-  );
+    ``,
+  ];
 
   const rptConf = rptLines.join('\n');
-  const iaxConf = iaxLines.join('\n');
+  const iaxConfDisk = [...iaxHeaderLines, ...iaxDiskRegLines, ...iaxFooterLines].join('\n');
+  const iaxConf = [...iaxHeaderLines, ...iaxMaskedRegLines, ...iaxFooterLines].join('\n');
   const simpleUsbConf = simpleUsbLines.join('\n');
 
   const files: [string, string][] = [
     ['rpt.conf', rptConf],
-    ['iax.conf', iaxConf],
+    ['iax.conf', iaxConfDisk],
     ['simpleusb.conf', simpleUsbConf],
   ];
 
@@ -1068,7 +1423,7 @@ export const allstarlink3Plugin: PluginManifest = {
 
       res.json({
         pluginId: 'allstarlink3',
-        pluginConfig: pluginCfg,
+        pluginConfig: toPublicPluginConfig(pluginCfg),
         presets: SIMPLEUSB_PRESETS,
         linkedNodes: readLinkedNodes(ctx),
         leases,
@@ -1091,9 +1446,28 @@ export const allstarlink3Plugin: PluginManifest = {
       res.json(scan);
     });
 
+    // Range-only check (GET never accepts passwords)
     router.get('/validate-node', async (req, res) => {
       const nodeNumber = String(req.query.node || '').trim();
       const result = await validateAslNodeNumber(nodeNumber);
+      res.status(result.valid ? 200 : 400).json(result);
+    });
+
+    // Full node & registration password validation against register.allstarlink.org:4569 (POST JSON body)
+    router.post('/validate-node', async (req, res) => {
+      const body = req.body || {};
+      const nodeNumber = String(body.nodeNumber || '').trim();
+      let password = typeof body.password === 'string' ? body.password.trim() : '';
+
+      // When re-validating an existing public node with blank password field, allow testing stored password
+      if (!password && body.useStoredPassword === true) {
+        const existing = readPluginConfig(ctx).nodes.find((n) => n.nodeNumber === nodeNumber);
+        if (existing?.registrationPassword) {
+          password = existing.registrationPassword;
+        }
+      }
+
+      const result = await validateAslNodeNumber(nodeNumber, password);
       res.status(result.valid ? 200 : 400).json(result);
     });
 
@@ -1102,9 +1476,29 @@ export const allstarlink3Plugin: PluginManifest = {
       try {
         const body = req.body || {};
         const nodeNumber = String(body.nodeNumber || '').trim();
-        const validation = await validateAslNodeNumber(nodeNumber);
-        if (!validation.valid || validation.nodeType === 'invalid') {
-          res.status(400).json({ error: validation.detail });
+        const kind = classifyNodeNumber(nodeNumber);
+        if (kind === 'invalid') {
+          res.status(400).json({
+            error: 'Node number must be 1001–1999 (Private) or 2000–9999999 (Public).',
+          });
+          return;
+        }
+
+        const pluginCfg = readPluginConfig(ctx);
+        const existingIdx = pluginCfg.nodes.findIndex((n) => n.nodeNumber === nodeNumber);
+        const existingNode = existingIdx >= 0 ? pluginCfg.nodes[existingIdx] : null;
+
+        let candidatePassword: string | undefined;
+        if (kind === 'public') {
+          const submittedPassword =
+            typeof body.registrationPassword === 'string' ? body.registrationPassword.trim() : '';
+          candidatePassword = submittedPassword || existingNode?.registrationPassword || '';
+        }
+
+        // Always run authoritative server-side validation; hard-block public nodes that fail IAX2 REGACK
+        const validation = await validateAslNodeNumber(nodeNumber, candidatePassword);
+        if (!validation.valid || validation.nodeType === 'invalid' || (kind === 'public' && !validation.authVerified)) {
+          res.status(400).json({ error: validation.detail, validation });
           return;
         }
 
@@ -1131,9 +1525,7 @@ export const allstarlink3Plugin: PluginManifest = {
             : `Public Node ${nodeNumber}`;
 
         const simpleUsb = sanitizeSimpleUsb(body.simpleUsb);
-        const pluginCfg = readPluginConfig(ctx);
 
-        const existingIdx = pluginCfg.nodes.findIndex((n) => n.nodeNumber === nodeNumber);
         const nextEntry: Asl3NodeEntry = {
           nodeNumber,
           nodeType: validation.nodeType,
@@ -1143,10 +1535,10 @@ export const allstarlink3Plugin: PluginManifest = {
           telemetryMode,
           allowConnections: body.allowConnections !== false,
           startupMacro: startupMacro.toUpperCase(),
-          usrpPort: existingIdx >= 0 ? pluginCfg.nodes[existingIdx].usrpPort : null,
+          usrpPort: existingNode ? existingNode.usrpPort : null,
           simpleUsb,
-          registrationVerified:
-            validation.nodeType === 'private' ? true : validation.registeredOnServer,
+          registrationPassword: kind === 'public' ? candidatePassword : undefined,
+          registrationVerified: validation.authVerified,
           registrationSummary: validation.detail,
         };
 
@@ -1163,14 +1555,16 @@ export const allstarlink3Plugin: PluginManifest = {
           'INFO',
           `${existingIdx >= 0 ? 'Updated' : 'Added'} ${nextEntry.nodeType} node ${nodeNumber} (driver=${channelDriver}${
             channelDriver === 'SimpleUSB' ? `, preset=${simpleUsb.preset}, devstr=${simpleUsb.devstr || 'unset'}` : ''
-          }${nextEntry.startupMacro ? `, startup_macro=${nextEntry.startupMacro}` : ''}).`
+          }${nextEntry.startupMacro ? `, startup_macro=${nextEntry.startupMacro}` : ''}${
+            kind === 'public' ? ', register.allstarlink.org=VERIFIED' : ''
+          }).`
         );
 
         res.status(existingIdx >= 0 ? 200 : 201).json({
           ok: true,
-          node: nextEntry,
+          node: toPublicNodeEntry(nextEntry),
           validation,
-          pluginConfig: pluginCfg,
+          pluginConfig: toPublicPluginConfig(pluginCfg),
           configs,
         });
       } catch (err) {
@@ -1209,7 +1603,7 @@ export const allstarlink3Plugin: PluginManifest = {
 
       const { instance, configs } = syncPluginRuntime(ctx, pluginCfg);
       ctx.appendJournal(instance.unitName, 'INFO', `Removed ASL3 node ${target} from configuration.`);
-      res.json({ ok: true, pluginConfig: pluginCfg, configs });
+      res.json({ ok: true, pluginConfig: toPublicPluginConfig(pluginCfg), configs });
     });
 
     router.put('/settings', (req, res) => {
@@ -1222,7 +1616,7 @@ export const allstarlink3Plugin: PluginManifest = {
         pluginCfg.nodelistRefreshMinutes = mins;
       }
       const { configs } = syncPluginRuntime(ctx, pluginCfg);
-      res.json({ ok: true, pluginConfig: pluginCfg, configs });
+      res.json({ ok: true, pluginConfig: toPublicPluginConfig(pluginCfg), configs });
     });
 
     router.post('/install-packages', async (_req, res) => {

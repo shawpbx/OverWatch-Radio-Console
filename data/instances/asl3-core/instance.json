@@ -1,0 +1,8 @@
+{
+  "unitName": "overwatch-asl3@asl3-core.service",
+  "pluginId": "allstarlink3",
+  "slug": "asl3-core",
+  "canonicalDir": "/opt/overwatch/instances/asl3-core",
+  "enabledAtBoot": false,
+  "updatedAt": "2026-12-14T16:08:09.336Z"
+}

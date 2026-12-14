@@ -1,0 +1,276 @@
+{
+  "schemaVersion": 1,
+  "auth": {
+    "username": "admin",
+    "passwordHash": null,
+    "createdAt": null
+  },
+  "station": {
+    "callsign": "KE6UPI",
+    "dmrId": "3107094",
+    "nxdnId": "1762",
+    "repeaterSuffix": "-R",
+    "locationName": "Murrieta",
+    "county": "Riverside County",
+    "nwsCountyZone": "CAC065",
+    "state": "CA",
+    "zipCode": "92563",
+    "gridSquare": "DM13jn",
+    "timezone": "America/Los_Angeles",
+    "autoDetectTimezone": true
+  },
+  "systemdPolicy": {
+    "instanceRoot": "/opt/overwatch/instances",
+    "disabledAtBootByDefault": true
+  },
+  "portPools": [
+    {
+      "id": "md380-emu",
+      "name": "MD380 Vocoder Emulator Pool",
+      "protocol": "udp",
+      "startPort": 2470,
+      "endPort": 2499,
+      "description": "Dedicated UDP pool for md380-emu AMBE vocoder instances (DVSwitch / cross-mode bridges)."
+    },
+    {
+      "id": "asl-iax",
+      "name": "AllStarLink IAX2 Pool",
+      "protocol": "udp",
+      "startPort": 4569,
+      "endPort": 4599,
+      "description": "IAX2 signaling and RTP audio ports for AllStarLink 3 nodes."
+    },
+    {
+      "id": "dvswitch-usrp",
+      "name": "DVSwitch USRP Audio Pool",
+      "protocol": "udp",
+      "startPort": 50001,
+      "endPort": 50099,
+      "description": "USRP TX/RX UDP audio bridge ports between Analog_Bridge, ASL3, and Web pyUC."
+    },
+    {
+      "id": "plugin-http",
+      "name": "Plugin Local HTTP Services",
+      "protocol": "tcp",
+      "startPort": 8100,
+      "endPort": 8199,
+      "description": "Internal loopback TCP ports for plugin web bridges and local RPC daemons."
+    }
+  ],
+  "portLeases": [
+    {
+      "id": "lease-core-webui",
+      "port": 3000,
+      "protocol": "tcp",
+      "poolId": null,
+      "ownerPlugin": "core",
+      "instanceSlug": null,
+      "label": "OverWatch Console HTTP/SSE Server",
+      "createdAt": "2026-12-14T13:48:32.349Z"
+    },
+    {
+      "id": "lease-1797256112390-lh6x",
+      "port": 2470,
+      "protocol": "udp",
+      "poolId": "md380-emu",
+      "ownerPlugin": "diag-probe",
+      "instanceSlug": "loopback",
+      "label": "Diagnostic Vocoder Loopback",
+      "createdAt": "2026-12-14T13:48:32.390Z"
+    },
+    {
+      "id": "lease-1797256983550-zrt6",
+      "port": 4569,
+      "protocol": "udp",
+      "poolId": "asl-iax",
+      "ownerPlugin": "allstarlink3",
+      "instanceSlug": "asl-599990",
+      "label": "ASL3 IAX2 Signaling & Audio",
+      "createdAt": "2026-12-14T14:03:03.550Z"
+    },
+    {
+      "id": "lease-1797256983560-63ac",
+      "port": 50001,
+      "protocol": "udp",
+      "poolId": "dvswitch-usrp",
+      "ownerPlugin": "allstarlink3",
+      "instanceSlug": "asl-599990",
+      "label": "ASL3 USRP Cross-Mode Audio Bridge",
+      "createdAt": "2026-12-14T14:03:03.560Z"
+    },
+    {
+      "id": "lease-1797259665378-eu3y",
+      "port": 50002,
+      "protocol": "udp",
+      "poolId": "dvswitch-usrp",
+      "ownerPlugin": "allstarlink3",
+      "instanceSlug": "asl-599990",
+      "label": "ASL3 Node 599990 USRP Bridge",
+      "createdAt": "2026-12-14T14:47:45.378Z"
+    }
+  ],
+  "plugins": {
+    "diag-probe": {
+      "id": "diag-probe",
+      "installed": true,
+      "enabled": true,
+      "installedAt": "2026-12-14T13:48:32.349Z",
+      "enabledAt": "2026-12-14T13:48:32.349Z",
+      "config": {
+        "loopbackTalkgroup": "TG 9990 (Parrot)",
+        "beaconIntervalSec": 300,
+        "txHoldMs": 1800
+      }
+    },
+    "net-beacon": {
+      "id": "net-beacon",
+      "installed": false,
+      "enabled": false,
+      "installedAt": null,
+      "enabledAt": null,
+      "config": {
+        "announcementPrefix": "OverWatch Repeater ID",
+        "includeGridSquare": true
+      }
+    },
+    "allstarlink3": {
+      "id": "allstarlink3",
+      "installed": true,
+      "enabled": true,
+      "installedAt": "2026-12-14T14:03:03.525Z",
+      "enabledAt": "2026-12-14T14:03:03.525Z",
+      "config": {
+        "nodeNumber": "599990",
+        "channelDriver": "USRP",
+        "duplexMode": 1,
+        "telemetryMode": "timed",
+        "allowConnections": true,
+        "nodelistRefreshMinutes": 30,
+        "usrpBridgeEnabled": true,
+        "linkedNodes": [],
+        "activeNodeNumber": "599990",
+        "nodes": [
+          {
+            "nodeNumber": "599990",
+            "nodeType": "public",
+            "label": "ASL3 Node 599990",
+            "channelDriver": "USRP",
+            "duplexMode": 1,
+            "telemetryMode": "timed",
+            "allowConnections": true,
+            "startupMacro": "",
+            "usrpPort": 50002,
+            "simpleUsb": {
+              "preset": "cm108",
+              "devstr": "",
+              "carrierfrom": "usbinvert",
+              "ctcssfrom": "no",
+              "invertptt": 0,
+              "rxboost": 0,
+              "plfilter": 1,
+              "deemphasis": 0,
+              "preemphasis": 0,
+              "rxmixerset": 500,
+              "txmixaset": 500,
+              "txmixbset": 0
+            },
+            "registrationVerified": false
+          }
+        ]
+      }
+    }
+  },
+  "instances": {
+    "overwatch-diag@loopback.service": {
+      "slug": "loopback",
+      "pluginId": "diag-probe",
+      "unitTemplate": "overwatch-diag@.service",
+      "unitName": "overwatch-diag@loopback.service",
+      "instanceDir": "/opt/overwatch/instances/loopback",
+      "enabledAtBoot": false,
+      "state": "active",
+      "pid": 143,
+      "startedAt": "2026-12-14T13:48:32.391Z",
+      "lastError": null,
+      "description": "Diagnostic loopback transceiver bound to UDP 2470 (md380-emu pool)"
+    },
+    "overwatch-asl3@asl3-core.service": {
+      "slug": "asl3-core",
+      "pluginId": "allstarlink3",
+      "unitTemplate": "overwatch-asl3@.service",
+      "unitName": "overwatch-asl3@asl3-core.service",
+      "instanceDir": "/opt/overwatch/instances/asl3-core",
+      "enabledAtBoot": false,
+      "state": "active",
+      "pid": 2567,
+      "startedAt": "2026-12-14T16:08:09.336Z",
+      "lastError": null,
+      "description": "AllStarLink 3 Asterisk/app_rpt (Nodes: 599990 · IAX2 UDP 4569)"
+    }
+  },
+  "jobs": {
+    "core-wx-check": {
+      "id": "core-wx-check",
+      "name": "NWS Weather Alert Poll",
+      "pluginId": "core",
+      "kind": "cron",
+      "schedule": "*/5 * * * *",
+      "enabled": false,
+      "actionType": "weather-check",
+      "targetAudioId": null,
+      "payload": "Check NWS CAP feed for configured county/ZIP",
+      "lastRunAt": null,
+      "nextRunAt": null,
+      "lastStatus": "never",
+      "lastOutput": null,
+      "runCount": 0
+    },
+    "diag-probe-heartbeat": {
+      "id": "diag-probe-heartbeat",
+      "name": "Loopback Integrity Ping",
+      "pluginId": "diag-probe",
+      "kind": "interval",
+      "schedule": "5m",
+      "enabled": false,
+      "actionType": "diagnostic-ping",
+      "targetAudioId": "diag-loopback-0",
+      "payload": "OverWatch Diagnostic Loopback Verification Tone",
+      "lastRunAt": null,
+      "nextRunAt": null,
+      "lastStatus": "never",
+      "lastOutput": null,
+      "runCount": 0
+    },
+    "asl3-nodelist-refresh": {
+      "id": "asl3-nodelist-refresh",
+      "name": "ASL3 Nodelist Updater (asl3-update-nodelist)",
+      "pluginId": "allstarlink3",
+      "kind": "interval",
+      "schedule": "30m",
+      "enabled": true,
+      "actionType": "asl-macro",
+      "targetAudioId": null,
+      "payload": "asl3-update-nodelist",
+      "lastRunAt": "2026-12-14T16:03:21.354Z",
+      "nextRunAt": "2026-12-14T16:38:09.336Z",
+      "lastStatus": "ok",
+      "lastOutput": "Executed asl-macro (asl3-update-nodelist).",
+      "runCount": 5
+    }
+  },
+  "lastHeard": [
+    {
+      "id": "lh-boot-1",
+      "timestamp": "2026-12-14T13:48:32.349Z",
+      "sourcePlugin": "diag-probe",
+      "targetId": "diag-loopback-0",
+      "callsign": "W1AW",
+      "dmrId": "3100001",
+      "talkgroup": "TG 9990 (Parrot)",
+      "mode": "Diagnostic",
+      "direction": "TX",
+      "durationSec": 1.8,
+      "note": "Core boot loopback self-test"
+    }
+  ]
+}

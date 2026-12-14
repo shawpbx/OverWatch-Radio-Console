@@ -1,0 +1,8 @@
+{
+  "unitName": "overwatch-diag@loopback.service",
+  "pluginId": "diag-probe",
+  "slug": "loopback",
+  "canonicalDir": "/opt/overwatch/instances/loopback",
+  "enabledAtBoot": false,
+  "updatedAt": "2026-12-14T16:08:09.317Z"
+}
