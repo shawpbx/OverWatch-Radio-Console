@@ -1072,7 +1072,26 @@ const HOST_RPT_D_DIR = '/etc/asterisk/rpt.d';
 const HOST_SIMPLEUSB_CONF_PATH = '/etc/asterisk/simpleusb.conf';
 const HOST_RPT_CONF_PATH = '/etc/asterisk/rpt.conf';
 const HOST_IAX_CONF_PATH = '/etc/asterisk/iax.conf';
+const HOST_MODULES_CONF_PATH = '/etc/asterisk/modules.conf';
 const RPT_D_INCLUDE_DIRECTIVE = '#tryinclude rpt.d/*.conf';
+
+const REQUIRED_ASTERISK_CHANNEL_MODULES: readonly {
+  moduleName: string;
+  loadLine: string;
+}[] = [
+  {
+    moduleName: 'chan_dahdi.so',
+    loadLine: 'load = chan_dahdi.so ; DAHDI Telephony w/PRI & SS7 & MFC/R2',
+  },
+  {
+    moduleName: 'chan_simpleusb.so',
+    loadLine: 'load = chan_simpleusb.so ; SimpleUSB Radio Interface Channel Driver',
+  },
+  {
+    moduleName: 'chan_usrp.so',
+    loadLine: 'load = chan_usrp.so ; USRP Channel Module',
+  },
+];
 
 function normalizeStanzaNodeNumber(stanzaHeader: string): string | null {
   const clean = stanzaHeader.trim();
@@ -1379,29 +1398,80 @@ function writeFileAtomicallyIfWritable(targetPath: string, content: string): { o
   }
 }
 
-async function reloadAsteriskSimpleUsbAndRpt(): Promise<{ reloaded: boolean; output: string }> {
-  const asteriskBin = findBinaryOnPath('asterisk');
-  if (!asteriskBin.available || !asteriskBin.path) {
+async function restartAsteriskService(): Promise<{
+  reloaded: boolean;
+  output: string;
+  permissionError: string | null;
+}> {
+  const systemctlBin = findBinaryOnPath('systemctl');
+  if (!systemctlBin.available || !systemctlBin.path) {
     return {
       reloaded: false,
-      output: 'Asterisk binary not installed on this host (reload skipped).',
+      output: 'systemctl not available on this host (asterisk.service restart skipped).',
+      permissionError: null,
     };
   }
 
-  const [susbRes, iaxRes, rptRes] = await Promise.all([
-    runFixedCommand(asteriskBin.path, ['-rx', 'module reload chan_simpleusb.so'], 5000),
-    runFixedCommand(asteriskBin.path, ['-rx', 'iax2 reload'], 5000),
-    runFixedCommand(asteriskBin.path, ['-rx', 'rpt reload'], 5000),
-  ]);
+  // Verify asterisk.service exists on this host before attempting a restart
+  const unitCheck = await runFixedCommand(
+    systemctlBin.path,
+    ['show', '-p', 'LoadState', '--value', 'asterisk.service'],
+    4000
+  );
+  if (!unitCheck.ok || unitCheck.output.trim() === 'not-found' || !unitCheck.output.trim()) {
+    return {
+      reloaded: false,
+      output: 'asterisk.service is not installed on this host (restart skipped).',
+      permissionError: null,
+    };
+  }
 
-  const combined = [susbRes.output, iaxRes.output, rptRes.output].filter(Boolean).join(' | ');
-  const reloaded =
-    (susbRes.ok || iaxRes.ok || rptRes.ok) && !/Unable to connect to remote asterisk/i.test(combined);
+  const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+
+  // 1. Try direct systemctl restart (works as root or via Polkit rule 49-overwatch-asterisk.rules)
+  const directRes = await runFixedCommand(
+    systemctlBin.path,
+    ['restart', 'asterisk.service'],
+    20000
+  );
+  if (directRes.ok) {
+    return {
+      reloaded: true,
+      output: 'Restarted asterisk.service.',
+      permissionError: null,
+    };
+  }
+
+  // 2. Fallback to scoped passwordless sudo if not root
+  if (!isRoot) {
+    const sudoBin = findBinaryOnPath('sudo');
+    if (sudoBin.available && sudoBin.path) {
+      const sudoRes = await runFixedCommand(
+        sudoBin.path,
+        ['-n', systemctlBin.path, 'restart', 'asterisk.service'],
+        20000
+      );
+      if (sudoRes.ok) {
+        return {
+          reloaded: true,
+          output: 'Restarted asterisk.service.',
+          permissionError: null,
+        };
+      }
+      const errDetail = (sudoRes.output || directRes.output || 'Permission denied').replace(/\s+/g, ' ').trim();
+      return {
+        reloaded: false,
+        output: 'Could not restart asterisk.service.',
+        permissionError: `asterisk.service restart failed (${errDetail})`,
+      };
+    }
+  }
+
+  const errDetail = (directRes.output || 'Permission denied').replace(/\s+/g, ' ').trim();
   return {
-    reloaded,
-    output: reloaded
-      ? 'Reloaded chan_simpleusb, iax2, and app_rpt in Asterisk.'
-      : combined || 'Asterisk service not active; reload skipped.',
+    reloaded: false,
+    output: 'Could not restart asterisk.service.',
+    permissionError: `asterisk.service restart failed (${errDetail})`,
   };
 }
 
@@ -1701,6 +1771,131 @@ export function upsertIaxRegisterInText(
   return { nextText: normalizeConfigHygiene(`${base}[general]\n${regLine}`), updated: true };
 }
 
+/**
+ * Ensures chan_dahdi.so, chan_simpleusb.so, and chan_usrp.so are enabled with `load = ...`
+ * inside [modules] in /etc/asterisk/modules.conf, replacing any `noload` or commented entries
+ * and removing conflicting duplicate `noload` lines without altering unrelated modules.
+ */
+export function ensureAsteriskChannelModulesInText(existingText: string): {
+  nextText: string;
+  changed: boolean;
+  enabledModules: string[];
+} {
+  const clean = existingText.replace(/\r\n/g, '\n');
+  const lines = clean.split('\n');
+  const handled = new Set<string>();
+  const enabledModules: string[] = [];
+  let changed = false;
+
+  const moduleMatchers = REQUIRED_ASTERISK_CHANNEL_MODULES.map((m) => ({
+    ...m,
+    escaped: m.moduleName.replace(/\./g, '\\.'),
+  }));
+
+  let inModulesSection = false;
+  let hasModulesSection = false;
+  const out: string[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    const sectionMatch = trimmed.match(/^\[([a-zA-Z0-9_-]{1,48})\]/);
+    if (sectionMatch) {
+      inModulesSection = sectionMatch[1].toLowerCase() === 'modules';
+      if (inModulesSection) hasModulesSection = true;
+      out.push(raw);
+      continue;
+    }
+
+    if (!inModulesSection) {
+      out.push(raw);
+      continue;
+    }
+
+    let matchedLine = false;
+    for (const mod of moduleMatchers) {
+      // Matches active load/noload OR commented ;load/;noload for this module
+      const regex = new RegExp(
+        `^\\s*(;\\s*)?(no)?load\\s*=>?\\s*${mod.escaped}(?:\\s*;.*|\\s*)$`,
+        'i'
+      );
+      const m = raw.match(regex);
+      if (!m) continue;
+
+      matchedLine = true;
+      const isCommented = Boolean(m[1]);
+      const isNoLoad = Boolean(m[2]);
+
+      if (!handled.has(mod.moduleName)) {
+        handled.add(mod.moduleName);
+        if (!isCommented && !isNoLoad) {
+          // Already actively loaded
+          out.push(raw);
+        } else {
+          out.push(mod.loadLine);
+          enabledModules.push(mod.moduleName);
+          changed = true;
+        }
+      } else if (!isCommented && isNoLoad) {
+        // Drop conflicting duplicate active noload line
+        changed = true;
+      } else {
+        out.push(raw);
+      }
+      break;
+    }
+
+    if (!matchedLine) {
+      out.push(raw);
+    }
+  }
+
+  const missing = moduleMatchers.filter((m) => !handled.has(m.moduleName));
+  if (missing.length > 0) {
+    changed = true;
+    for (const m of missing) enabledModules.push(m.moduleName);
+
+    if (hasModulesSection) {
+      const modIdx = out.findIndex((l) => /^\[modules\](\s|$|;)/i.test(l.trim()));
+      let insertIdx = out.length;
+      for (let i = modIdx + 1; i < out.length; i++) {
+        if (/^\[[a-zA-Z0-9_-]{1,48}\]/.test(out[i].trim())) {
+          insertIdx = i;
+          break;
+        }
+      }
+      while (insertIdx > modIdx + 1 && out[insertIdx - 1].trim() === '') {
+        insertIdx--;
+      }
+      out.splice(
+        insertIdx,
+        0,
+        ...missing.map((m) => m.loadLine)
+      );
+    } else {
+      const base = out.join('\n').trimEnd();
+      const appended = [
+        base ? `${base}\n` : '',
+        '[modules]',
+        ...missing.map((m) => m.loadLine),
+      ]
+        .filter(Boolean)
+        .join('\n');
+      return {
+        nextText: `${appended.trimEnd()}\n`,
+        changed: true,
+        enabledModules,
+      };
+    }
+  }
+
+  return {
+    nextText: changed ? `${out.join('\n').trimEnd()}\n` : existingText,
+    changed,
+    enabledModules,
+  };
+}
+
 interface HostAsteriskSyncSummary {
   action: 'provisioned' | 'removed' | 'updated' | 'none';
   hostFileUpdated: boolean;
@@ -1708,6 +1903,7 @@ interface HostAsteriskSyncSummary {
   rptConfUpdated: boolean;
   simpleUsbConfUpdated: boolean;
   iaxConfUpdated: boolean;
+  modulesConfUpdated?: boolean;
   reloaded: boolean;
   permissionWarning: string | null;
   detail: string;
@@ -1730,6 +1926,7 @@ async function syncHostAsteriskOnSave(params: {
   let rptConfUpdated = false;
   let simpleUsbConfUpdated = false;
   let iaxConfUpdated = false;
+  let modulesConfUpdated = false;
 
   // 1. Ensure /etc/asterisk/rpt.d/ exists and write modular /etc/asterisk/rpt.d/<node#>.conf
   if (fs.existsSync(HOST_ASTERISK_DIR)) {
@@ -1817,14 +2014,34 @@ async function syncHostAsteriskOnSave(params: {
     }
   }
 
-  const anyHostWritten = rptDWritten || rptConfUpdated || simpleUsbConfUpdated || iaxConfUpdated;
+  // 5. Ensure channel drivers (chan_dahdi.so, chan_simpleusb.so, chan_usrp.so) are enabled in /etc/asterisk/modules.conf
+  if (fs.existsSync(HOST_MODULES_CONF_PATH)) {
+    const existingModules = fs.readFileSync(HOST_MODULES_CONF_PATH, 'utf-8');
+    const modRes = ensureAsteriskChannelModulesInText(existingModules);
+    if (modRes.changed) {
+      const modWrite = writeFileAtomicallyIfWritable(HOST_MODULES_CONF_PATH, modRes.nextText);
+      if (modWrite.ok) {
+        modulesConfUpdated = true;
+        notes.push(`Enabled ${modRes.enabledModules.join(', ')} in ${HOST_MODULES_CONF_PATH}`);
+      } else if (modWrite.reason) {
+        permErrors.push(`${HOST_MODULES_CONF_PATH}: ${modWrite.reason}`);
+      }
+    }
+  }
+
+  const anyHostWritten =
+    rptDWritten || rptConfUpdated || simpleUsbConfUpdated || iaxConfUpdated || modulesConfUpdated;
   const reloadRes = anyHostWritten
-    ? await reloadAsteriskSimpleUsbAndRpt()
-    : { reloaded: false, output: '' };
+    ? await restartAsteriskService()
+    : { reloaded: false, output: '', permissionError: null };
+
+  if (reloadRes.permissionError) {
+    permErrors.push(reloadRes.permissionError);
+  }
 
   const permissionWarning =
     permErrors.length > 0
-      ? `Could not write host Asterisk config (${permErrors.join('; ')}). Run "sudo bash /opt/overwatch/app/install.sh --update" once on your Debian 13 host to grant /etc/asterisk and /etc/asterisk/rpt.d write permissions to overwatch-console.service.`
+      ? `Host Asterisk sync warning (${permErrors.join('; ')}). Run "sudo bash /opt/overwatch/app/install.sh --update" once on your Debian 13 host to grant /etc/asterisk write and asterisk.service restart permissions.`
       : null;
 
   const detail = anyHostWritten
@@ -1839,6 +2056,7 @@ async function syncHostAsteriskOnSave(params: {
     rptConfUpdated: rptDWritten || rptConfUpdated,
     simpleUsbConfUpdated,
     iaxConfUpdated,
+    modulesConfUpdated,
     reloaded: reloadRes.reloaded,
     permissionWarning,
     detail,
@@ -1920,12 +2138,16 @@ async function syncHostAsteriskOnDelete(
 
   const anyHostWritten = rptDDeleted || rptConfUpdated || simpleUsbConfUpdated || iaxConfUpdated;
   const reloadRes = anyHostWritten
-    ? await reloadAsteriskSimpleUsbAndRpt()
-    : { reloaded: false, output: '' };
+    ? await restartAsteriskService()
+    : { reloaded: false, output: '', permissionError: null };
+
+  if (reloadRes.permissionError) {
+    permErrors.push(reloadRes.permissionError);
+  }
 
   const permissionWarning =
     permErrors.length > 0
-      ? `Could not update host Asterisk config (${permErrors.join('; ')}). Run "sudo bash /opt/overwatch/app/install.sh --update" once on your Debian 13 host to grant /etc/asterisk and /etc/asterisk/rpt.d write permissions.`
+      ? `Host Asterisk sync warning (${permErrors.join('; ')}). Run "sudo bash /opt/overwatch/app/install.sh --update" once on your Debian 13 host to grant /etc/asterisk write and asterisk.service restart permissions.`
       : null;
 
   return {

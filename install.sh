@@ -201,6 +201,8 @@ uninstall_overwatch() {
   systemctl disable --now "${SERVICE_NAME}.service" 2>/dev/null || true
   rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
   rm -f "/etc/sudoers.d/overwatch"
+  rm -f "/etc/sudoers.d/overwatch-asterisk"
+  rm -f "/etc/polkit-1/rules.d/49-overwatch-asterisk.rules"
   systemctl daemon-reload
 
   log_ok "Service ${SERVICE_NAME} removed."
@@ -451,7 +453,89 @@ configure_asterisk_permissions() {
         fi
       fi
 
-      for conf in /etc/asterisk/rpt.conf /etc/asterisk/simpleusb.conf /etc/asterisk/iax.conf; do
+      # Ensure required ASL3 channel drivers are loaded in /etc/asterisk/modules.conf
+      if [[ -f /etc/asterisk/modules.conf ]] && command -v python3 >/dev/null 2>&1; then
+        python3 - <<'PYEOF'
+import pathlib, re
+
+path = pathlib.Path('/etc/asterisk/modules.conf')
+text = path.read_text(encoding='utf-8').replace('\r\n', '\n')
+lines = text.split('\n')
+required = [
+    ('chan_dahdi.so', 'load = chan_dahdi.so ; DAHDI Telephony w/PRI & SS7 & MFC/R2'),
+    ('chan_simpleusb.so', 'load = chan_simpleusb.so ; SimpleUSB Radio Interface Channel Driver'),
+    ('chan_usrp.so', 'load = chan_usrp.so ; USRP Channel Module'),
+]
+
+handled = set()
+changed = False
+in_modules = False
+has_modules = False
+out = []
+
+for raw in lines:
+    stripped = raw.strip()
+    sec = re.match(r'^\[([A-Za-z0-9_-]{1,48})\]', stripped)
+    if sec:
+        in_modules = sec.group(1).lower() == 'modules'
+        if in_modules:
+            has_modules = True
+        out.append(raw)
+        continue
+    if not in_modules:
+        out.append(raw)
+        continue
+    matched = False
+    for mod_name, load_line in required:
+        pat = re.compile(r'^\s*(;\s*)?(no)?load\s*=>?\s*' + re.escape(mod_name) + r'(?:\s*;.*|\s*)$', re.IGNORECASE)
+        m = pat.match(raw)
+        if not m:
+            continue
+        matched = True
+        is_commented = bool(m.group(1))
+        is_noload = bool(m.group(2))
+        if mod_name not in handled:
+            handled.add(mod_name)
+            if not is_commented and not is_noload:
+                out.append(raw)
+            else:
+                out.append(load_line)
+                changed = True
+        elif not is_commented and is_noload:
+            changed = True
+        else:
+            out.append(raw)
+        break
+    if not matched:
+        out.append(raw)
+
+missing = [load_line for mod_name, load_line in required if mod_name not in handled]
+if missing:
+    changed = True
+    if has_modules:
+        mod_idx = next(i for i, l in enumerate(out) if re.match(r'^\[modules\](\s|$|;)', l.strip(), re.IGNORECASE))
+        ins = len(out)
+        for i in range(mod_idx + 1, len(out)):
+            if re.match(r'^\[[A-Za-z0-9_-]{1,48}\]', out[i].strip()):
+                ins = i
+                break
+        while ins > mod_idx + 1 and out[ins - 1].strip() == '':
+            ins -= 1
+        out[ins:ins] = missing
+    else:
+        out.extend(['', '[modules]', *missing])
+
+if changed:
+    path.write_text('\n'.join(out).rstrip() + '\n', encoding='utf-8')
+    print('UPDATED')
+PYEOF
+        if systemctl is-active --quiet asterisk.service 2>/dev/null || systemctl list-unit-files asterisk.service >/dev/null 2>&1; then
+          systemctl restart asterisk.service 2>/dev/null || true
+        fi
+        log_ok "Verified chan_dahdi.so, chan_simpleusb.so, and chan_usrp.so are loaded in /etc/asterisk/modules.conf."
+      fi
+
+      for conf in /etc/asterisk/rpt.conf /etc/asterisk/simpleusb.conf /etc/asterisk/iax.conf /etc/asterisk/modules.conf; do
         if [[ -f "${conf}" ]]; then
           chgrp asterisk "${conf}" || true
           chmod g+rw "${conf}" || true
@@ -473,6 +557,7 @@ configure_asterisk_permissions() {
 
   # Ensure existing systemd unit ReadWritePaths includes -/etc/asterisk (for upgrades from older installs)
   local unit_file="/etc/systemd/system/${SERVICE_NAME}.service"
+  local unit_changed=0
   if [[ -f "${unit_file}" ]] && ! grep -q -- '-/etc/asterisk' "${unit_file}"; then
     log_info "Updating ${unit_file} ReadWritePaths to allow /etc/asterisk config provisioning..."
     if grep -q '^ReadWritePaths=' "${unit_file}"; then
@@ -480,8 +565,58 @@ configure_asterisk_permissions() {
     else
       sed -i -E "/^ProtectSystem=/a ReadWritePaths=${INSTALL_DIR} ${INSTANCE_ROOT} -/etc/asterisk" "${unit_file}"
     fi
+    unit_changed=1
+  fi
+
+  # Grant least-privilege overwatch user scoped permission to restart asterisk.service
+  # Prefer Polkit (works with NoNewPrivileges=true); install scoped sudoers fallback if Polkit is unavailable.
+  local polkit_ok=0
+  if [[ -d /etc/polkit-1/rules.d ]]; then
+    cat > /etc/polkit-1/rules.d/49-overwatch-asterisk.rules <<EOF
+// Managed by OverWatch Radio Console installer
+// Allows least-privilege '${SERVICE_USER}' user to restart asterisk.service after ASL3 config updates.
+polkit.addRule(function(action, subject) {
+  if (
+    action.id == "org.freedesktop.systemd1.manage-units" &&
+    action.lookup("unit") == "asterisk.service" &&
+    subject.user == "${SERVICE_USER}"
+  ) {
+    return polkit.Result.YES;
+  }
+});
+EOF
+    chmod 0644 /etc/polkit-1/rules.d/49-overwatch-asterisk.rules
+    if systemctl is-active --quiet polkit 2>/dev/null || command -v pkaction >/dev/null 2>&1; then
+      polkit_ok=1
+      log_ok "Installed scoped Polkit rule (/etc/polkit-1/rules.d/49-overwatch-asterisk.rules) for asterisk.service restart."
+    fi
+  fi
+
+  if [[ -d /etc/sudoers.d ]]; then
+    local ast_sudoers_tmp
+    TMP_DIR="${TMP_DIR:-$(mktemp -d)}"
+    ast_sudoers_tmp="${TMP_DIR}/overwatch-asterisk.sudoers"
+    cat > "${ast_sudoers_tmp}" <<EOF
+# Managed by OverWatch Radio Console installer — scoped asterisk.service restart
+Defaults:${SERVICE_USER} !requiretty
+${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart asterisk.service
+${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart asterisk
+EOF
+    if ! command -v visudo >/dev/null 2>&1 || visudo -cf "${ast_sudoers_tmp}" >/dev/null 2>&1; then
+      install -m 0440 -o root -g root "${ast_sudoers_tmp}" /etc/sudoers.d/overwatch-asterisk
+      log_ok "Installed scoped sudoers fallback (/etc/sudoers.d/overwatch-asterisk) for asterisk.service restart."
+    fi
+    # If Polkit is not active on this host, sudo needs NoNewPrivileges=false to execute
+    if [[ "${polkit_ok}" -eq 0 && -f "${unit_file}" ]] && grep -q '^NoNewPrivileges=true' "${unit_file}"; then
+      sed -i 's|^NoNewPrivileges=true$|NoNewPrivileges=false|' "${unit_file}"
+      unit_changed=1
+      log_info "Polkit not active; enabled sudo execution in ${unit_file} for scoped asterisk.service restart."
+    fi
+  fi
+
+  if [[ "${unit_changed}" -eq 1 ]]; then
     systemctl daemon-reload
-    log_ok "Updated ${unit_file} ReadWritePaths and reloaded systemd."
+    log_ok "Updated ${unit_file} and reloaded systemd."
   fi
 }
 

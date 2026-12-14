@@ -991,7 +991,8 @@ export const AllStarLink3Panel: React.FC<{
                   <span className="font-mono">/etc/asterisk/rpt.d/{draft.nodeNumber.trim() || '<node#>'}.conf</span>{' '}
                   (loaded via <span className="font-mono">#tryinclude rpt.d/*.conf</span>),{' '}
                   <span className="font-mono">simpleusb.conf</span>, and{' '}
-                  <span className="font-mono">iax.conf</span>, then runs <span className="font-mono">rpt reload</span>.
+                  <span className="font-mono">iax.conf</span>, then restarts{' '}
+                  <span className="font-mono">asterisk.service</span>.
                 </p>
               </div>
               {isAddingNode && (
