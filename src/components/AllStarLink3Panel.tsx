@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Copy,
   Download,
@@ -84,6 +85,7 @@ interface UsbAudioDeviceInfo {
   product: string;
   chipHint: string;
   isCm108Compatible: boolean;
+  inUseByNodes?: string[];
 }
 
 interface NodeValidationResult {
@@ -152,6 +154,7 @@ interface Asl3StatusPayload {
     devices: UsbAudioDeviceInfo[];
     scannedAt: string;
     source: string;
+    devstrBindings?: Record<string, string[]>;
   };
   lastInstallRun: Asl3InstallRun | null;
   configs: {
@@ -160,6 +163,25 @@ interface Asl3StatusPayload {
     simpleUsbConf: string;
   };
 }
+
+type Asl3ConfirmModal =
+  | null
+  | {
+      kind: 'devstr-conflict';
+      nodeNumber: string;
+      devstr: string;
+      conflictingNodes: string[];
+    }
+  | {
+      kind: 'driver-switch-remove';
+      nodeNumber: string;
+      nextDriver: Asl3ChannelDriver;
+    }
+  | {
+      kind: 'delete-simpleusb-node';
+      nodeNumber: string;
+      label: string;
+    };
 
 type Asl3Tab = 'config' | 'installer' | 'links' | 'files' | 'simpleusb-tune' | 'sa818';
 
@@ -224,6 +246,7 @@ export const AllStarLink3Panel: React.FC<{
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [confirmModal, setConfirmModal] = useState<Asl3ConfirmModal>(null);
 
   const loadStatus = useCallback(async (selectNode?: string) => {
     try {
@@ -475,9 +498,77 @@ export const AllStarLink3Panel: React.FC<{
     }
   };
 
+  const getConflictingNodesForDevstr = (devstr: string, currentNodeNumber: string): string[] => {
+    const cleanDev = devstr.trim();
+    if (!cleanDev || !data) return [];
+    const owners = new Set<string>();
+    const bindings = data.usbScan.devstrBindings || {};
+    for (const owner of bindings[cleanDev] || []) {
+      owners.add(owner);
+    }
+    for (const node of data.pluginConfig.nodes) {
+      if (node.channelDriver === 'SimpleUSB' && node.simpleUsb?.devstr?.trim() === cleanDev) {
+        owners.add(node.nodeNumber);
+      }
+    }
+    owners.delete(currentNodeNumber.trim());
+    return Array.from(owners).sort();
+  };
+
+  const executeSaveNode = async (confirmDevstrConflict = false) => {
+    if (!draft) return;
+    setConfirmModal(null);
+    setBusy('save-node');
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        node: Asl3NodeEntry;
+        validation: NodeValidationResult;
+        simpleUsbSync?: {
+          action: 'provisioned' | 'removed' | 'none';
+          hostFileUpdated: boolean;
+          reloaded: boolean;
+          detail: string;
+        };
+      }>('/api/plugins/allstarlink3/nodes', {
+        method: 'POST',
+        body: {
+          ...draft,
+          registrationPassword: registrationPassword.trim() || undefined,
+          confirmDevstrConflict,
+        },
+      });
+
+      // Also persist nodelist interval if edited
+      await apiRequest('/api/plugins/allstarlink3/settings', {
+        method: 'PUT',
+        body: {
+          activeNodeNumber: res.node.nodeNumber,
+          nodelistRefreshMinutes: Number(nodelistInterval) || 30,
+        },
+      });
+
+      setRegistrationPassword('');
+      setShowPassword(false);
+      setValidation(res.validation);
+      await loadStatus(res.node.nodeNumber);
+      await onRefreshCore();
+      const syncSuffix = res.simpleUsbSync?.detail ? ` ${res.simpleUsbSync.detail}` : '';
+      setNotice(
+        `Saved ${res.node.nodeType} node ${res.node.nodeNumber} (${res.node.channelDriver}).${syncSuffix}`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save ASL3 node.');
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleSaveNode = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!draft) return;
+    if (!draft || !data) return;
 
     const kind = classifyClientNode(draft.nodeNumber);
     if (kind === 'invalid') {
@@ -504,62 +595,74 @@ export const AllStarLink3Panel: React.FC<{
       }
     }
 
-    setBusy('save-node');
+    // 1. Destructive confirmation when switching an existing SimpleUSB node to another channel driver
+    const existingSavedNode = !isAddingNode
+      ? data.pluginConfig.nodes.find((n) => n.nodeNumber === draft.nodeNumber.trim())
+      : undefined;
+    if (existingSavedNode?.channelDriver === 'SimpleUSB' && draft.channelDriver !== 'SimpleUSB') {
+      setConfirmModal({
+        kind: 'driver-switch-remove',
+        nodeNumber: existingSavedNode.nodeNumber,
+        nextDriver: draft.channelDriver,
+      });
+      return;
+    }
+
+    // 2. Duplicate USB devstr conflict confirmation
+    if (draft.channelDriver === 'SimpleUSB' && draft.simpleUsb.devstr.trim()) {
+      const conflicts = getConflictingNodesForDevstr(draft.simpleUsb.devstr, draft.nodeNumber);
+      if (conflicts.length > 0) {
+        setConfirmModal({
+          kind: 'devstr-conflict',
+          nodeNumber: draft.nodeNumber.trim(),
+          devstr: draft.simpleUsb.devstr.trim(),
+          conflictingNodes: conflicts,
+        });
+        return;
+      }
+    }
+
+    await executeSaveNode(false);
+  };
+
+  const executeDeleteNode = async (nodeNumber: string) => {
+    setConfirmModal(null);
+    setBusy(`delete:${nodeNumber}`);
     setError(null);
     setNotice(null);
     try {
       const res = await apiRequest<{
         ok: boolean;
-        node: Asl3NodeEntry;
-        validation: NodeValidationResult;
-      }>('/api/plugins/allstarlink3/nodes', {
-        method: 'POST',
-        body: {
-          ...draft,
-          registrationPassword: registrationPassword.trim() || undefined,
-        },
-      });
-
-      // Also persist nodelist interval if edited
-      await apiRequest('/api/plugins/allstarlink3/settings', {
-        method: 'PUT',
-        body: {
-          activeNodeNumber: res.node.nodeNumber,
-          nodelistRefreshMinutes: Number(nodelistInterval) || 30,
-        },
-      });
-
-      setRegistrationPassword('');
-      setShowPassword(false);
-      setValidation(res.validation);
-      await loadStatus(res.node.nodeNumber);
-      await onRefreshCore();
-      setNotice(
-        `Saved ${res.node.nodeType} node ${res.node.nodeNumber} (${res.node.channelDriver}) and regenerated rpt.conf, iax.conf, and simpleusb.conf.`
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save ASL3 node.');
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const handleDeleteNode = async (nodeNumber: string) => {
-    setBusy(`delete:${nodeNumber}`);
-    setError(null);
-    setNotice(null);
-    try {
-      await apiRequest(`/api/plugins/allstarlink3/nodes/${encodeURIComponent(nodeNumber)}`, {
+        simpleUsbSync?: {
+          action: 'removed' | 'none';
+          hostFileUpdated: boolean;
+          reloaded: boolean;
+          detail: string;
+        };
+      }>(`/api/plugins/allstarlink3/nodes/${encodeURIComponent(nodeNumber)}`, {
         method: 'DELETE',
       });
       await loadStatus();
       await onRefreshCore();
-      setNotice(`Removed ASL3 node ${nodeNumber}.`);
+      const syncSuffix = res.simpleUsbSync?.detail ? ` ${res.simpleUsbSync.detail}` : '';
+      setNotice(`Removed ASL3 node ${nodeNumber}.${syncSuffix}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to delete node.');
     } finally {
       setBusy(null);
     }
+  };
+
+  const handleRequestDeleteNode = (node: Asl3NodeEntry) => {
+    if (node.channelDriver === 'SimpleUSB') {
+      setConfirmModal({
+        kind: 'delete-simpleusb-node',
+        nodeNumber: node.nodeNumber,
+        label: node.label,
+      });
+      return;
+    }
+    void executeDeleteNode(node.nodeNumber);
   };
 
   const handleRunInstaller = async () => {
@@ -832,7 +935,7 @@ export const AllStarLink3Panel: React.FC<{
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          void handleDeleteNode(node.nodeNumber);
+                          handleRequestDeleteNode(node);
                         }}
                         disabled={busy !== null}
                         title={`Remove Node ${node.nodeNumber}`}
@@ -1209,36 +1312,106 @@ export const AllStarLink3Panel: React.FC<{
                         className="w-full h-9 px-3 text-xs font-mono bg-white dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
                       />
                     </div>
-                    <div className="text-[11px] font-mono text-slate-500 dark:text-[#7B8899] pb-2">
-                      Source: {data.usbScan.source} · {data.usbScan.devices.length} USB audio device(s) found
-                    </div>
+                    {data.usbScan.devices.length > 0 ? (
+                      <div>
+                        <label className="block text-xs text-slate-600 dark:text-[#9AA7B8] mb-1">
+                          Detected USB Audio Interfaces ({data.usbScan.devices.length})
+                        </label>
+                        <select
+                          value={
+                            data.usbScan.devices.some((d) => d.devstr === draft.simpleUsb.devstr)
+                              ? draft.simpleUsb.devstr
+                              : ''
+                          }
+                          onChange={(e) => {
+                            if (e.target.value) updateSimpleUsbField('devstr', e.target.value);
+                          }}
+                          className="w-full h-9 px-2.5 text-xs font-mono bg-white dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
+                        >
+                          <option value="">-- Select scanned USB interface --</option>
+                          {data.usbScan.devices.map((dev) => {
+                            const otherOwners = getConflictingNodesForDevstr(dev.devstr, draft.nodeNumber);
+                            const ownerSuffix =
+                              otherOwners.length > 0
+                                ? ` (In use by Node ${otherOwners.join(', ')})`
+                                : '';
+                            return (
+                              <option key={dev.devstr} value={dev.devstr}>
+                                {dev.devstr}
+                                {ownerSuffix} — {dev.chipHint}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+                    ) : (
+                      <div className="text-[11px] font-mono text-slate-500 dark:text-[#7B8899] pb-2">
+                        Source: {data.usbScan.source} · {data.usbScan.devices.length} USB audio device(s) found
+                      </div>
+                    )}
                   </div>
+
+                  {/* Live Duplicate USB devstr Conflict Warning Banner */}
+                  {(() => {
+                    const activeConflicts = getConflictingNodesForDevstr(
+                      draft.simpleUsb.devstr,
+                      draft.nodeNumber
+                    );
+                    if (activeConflicts.length === 0) return null;
+                    return (
+                      <div className="p-3 rounded-md border border-amber-500/50 bg-amber-500/10 flex items-start gap-2.5 text-xs text-amber-800 dark:text-amber-300">
+                        <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                        <div>
+                          <div className="font-semibold">
+                            Duplicate USB Interface Conflict ({draft.simpleUsb.devstr.trim()} is in use by Node{' '}
+                            {activeConflicts.join(', ')})
+                          </div>
+                          <p className="mt-0.5 text-[11px] opacity-90">
+                            Sharing a single USB audio interface across multiple SimpleUSB nodes will cause audio and PTT contention. Select a different USB port/interface or confirm explicitly when saving.
+                          </p>
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   {data.usbScan.devices.length > 0 ? (
                     <div className="divide-y divide-slate-200 dark:divide-[#1E2736] border-t border-slate-200 dark:border-[#1E2736] pt-2">
-                      {data.usbScan.devices.map((dev) => (
-                        <div
-                          key={dev.devstr}
-                          className="py-2 flex items-center justify-between gap-3 text-xs font-mono"
-                        >
-                          <div className="min-w-0">
-                            <span className="font-semibold text-amber-600 dark:text-amber-400">
-                              {dev.devstr}
-                            </span>{' '}
-                            <span className="text-slate-500">({dev.vidPid})</span>{' '}
-                            <span className="font-sans text-slate-700 dark:text-slate-300">
-                              {dev.chipHint} — {dev.product}
-                            </span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => updateSimpleUsbField('devstr', dev.devstr)}
-                            className="px-2.5 py-1 text-xs font-sans font-medium border border-amber-500/40 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 rounded whitespace-nowrap cursor-pointer"
+                      {data.usbScan.devices.map((dev) => {
+                        const otherOwners = getConflictingNodesForDevstr(dev.devstr, draft.nodeNumber);
+                        const isInUse = otherOwners.length > 0;
+                        return (
+                          <div
+                            key={dev.devstr}
+                            className="py-2 flex items-center justify-between gap-3 text-xs font-mono"
                           >
-                            Use devstr
-                          </button>
-                        </div>
-                      ))}
+                            <div className="min-w-0">
+                              <span className="font-semibold text-amber-600 dark:text-amber-400">
+                                {dev.devstr}
+                              </span>
+                              {isInUse && (
+                                <span className="ml-2 text-amber-600 dark:text-amber-400 font-semibold">
+                                  (In use by Node {otherOwners.join(', ')})
+                                </span>
+                              )}{' '}
+                              <span className="text-slate-500">({dev.vidPid})</span>{' '}
+                              <span className="font-sans text-slate-700 dark:text-slate-300">
+                                {dev.chipHint} — {dev.product}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => updateSimpleUsbField('devstr', dev.devstr)}
+                              className={`px-2.5 py-1 text-xs font-sans font-medium border rounded whitespace-nowrap cursor-pointer ${
+                                isInUse
+                                  ? 'border-amber-500/60 text-amber-700 dark:text-amber-300 hover:bg-amber-500/15'
+                                  : 'border-amber-500/40 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10'
+                              }`}
+                            >
+                              {isInUse ? 'Select (In Use)' : 'Use devstr'}
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
                   ) : (
                     <div className="text-xs text-slate-500 dark:text-[#8B98A9]">
@@ -1811,6 +1984,125 @@ export const AllStarLink3Panel: React.FC<{
           }))}
           onRefreshCore={onRefreshCore}
         />
+      )}
+
+      {/* IN-APP CONFIRMATION DIALOGS (DEVSTR CONFLICT & DESTRUCTIVE SIMPLEUSB STANZA REMOVAL) */}
+      {confirmModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70">
+          <div className="w-full max-w-md border border-slate-300 dark:border-[#243044] bg-white dark:bg-[#10151E] rounded-lg p-5 space-y-4 shadow-xl">
+            {confirmModal.kind === 'devstr-conflict' && (
+              <>
+                <div className="flex items-start gap-3">
+                  <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
+                      USB Interface Already Assigned
+                    </h3>
+                    <p className="mt-1 text-xs text-slate-600 dark:text-[#9AA7B8]">
+                      USB device <span className="font-mono font-semibold text-amber-600 dark:text-amber-400">{confirmModal.devstr}</span> is already bound to{' '}
+                      <strong>Node {confirmModal.conflictingNodes.join(', ')}</strong> in{' '}
+                      <span className="font-mono">/etc/asterisk/simpleusb.conf</span>.
+                    </p>
+                    <p className="mt-2 text-xs text-slate-600 dark:text-[#9AA7B8]">
+                      Sharing a single USB audio interface across multiple SimpleUSB nodes will cause <strong>audio and PTT contention</strong>. Are you sure you want to assign it to Node{' '}
+                      <span className="font-mono">{confirmModal.nodeNumber}</span>?
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-[#1E2736]">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmModal(null)}
+                    className="px-3 py-1.5 text-xs font-medium border border-slate-300 dark:border-[#243044] rounded-md text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#18202D] cursor-pointer"
+                  >
+                    Cancel &amp; Pick Another USB
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void executeSaveNode(true)}
+                    className="px-3.5 py-1.5 text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-md cursor-pointer"
+                  >
+                    Confirm &amp; Save Anyway
+                  </button>
+                </div>
+              </>
+            )}
+
+            {confirmModal.kind === 'driver-switch-remove' && (
+              <>
+                <div className="flex items-start gap-3">
+                  <AlertTriangle className="w-5 h-5 text-rose-500 shrink-0 mt-0.5" />
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
+                      Permanently Remove SimpleUSB Stanza [{confirmModal.nodeNumber}]?
+                    </h3>
+                    <p className="mt-1 text-xs text-slate-600 dark:text-[#9AA7B8]">
+                      Switching Node <span className="font-mono font-semibold">{confirmModal.nodeNumber}</span> from{' '}
+                      <span className="font-mono">SimpleUSB</span> to{' '}
+                      <span className="font-mono font-semibold">{confirmModal.nextDriver}</span> will{' '}
+                      <strong>permanently delete</strong> the{' '}
+                      <span className="font-mono">[{confirmModal.nodeNumber}]</span> stanza and any custom audio, mixer, or logic tuning values from{' '}
+                      <span className="font-mono">/etc/asterisk/simpleusb.conf</span>, then reload{' '}
+                      <span className="font-mono">chan_simpleusb</span> and <span className="font-mono">app_rpt</span>.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-[#1E2736]">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmModal(null)}
+                    className="px-3 py-1.5 text-xs font-medium border border-slate-300 dark:border-[#243044] rounded-md text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#18202D] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void executeSaveNode(false)}
+                    className="px-3.5 py-1.5 text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white rounded-md cursor-pointer"
+                  >
+                    Delete Stanza &amp; Switch Driver
+                  </button>
+                </div>
+              </>
+            )}
+
+            {confirmModal.kind === 'delete-simpleusb-node' && (
+              <>
+                <div className="flex items-start gap-3">
+                  <AlertTriangle className="w-5 h-5 text-rose-500 shrink-0 mt-0.5" />
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
+                      Delete SimpleUSB Node {confirmModal.nodeNumber}?
+                    </h3>
+                    <p className="mt-1 text-xs text-slate-600 dark:text-[#9AA7B8]">
+                      Deleting <strong>{confirmModal.label}</strong> (Node{' '}
+                      <span className="font-mono">{confirmModal.nodeNumber}</span>) will{' '}
+                      <strong>permanently delete</strong> the{' '}
+                      <span className="font-mono">[{confirmModal.nodeNumber}]</span> stanza and any custom audio/logic tuning values in{' '}
+                      <span className="font-mono">/etc/asterisk/simpleusb.conf</span> and reload Asterisk so the device is removed from SimpleUSB Tune.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-[#1E2736]">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmModal(null)}
+                    className="px-3 py-1.5 text-xs font-medium border border-slate-300 dark:border-[#243044] rounded-md text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#18202D] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void executeDeleteNode(confirmModal.nodeNumber)}
+                    className="px-3.5 py-1.5 text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white rounded-md cursor-pointer"
+                  >
+                    Delete Node &amp; Remove Stanza
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
       )}
     </div>
   );

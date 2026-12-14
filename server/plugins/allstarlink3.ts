@@ -129,6 +129,7 @@ export interface UsbAudioDeviceInfo {
   chipHint: string;
   isCm108Compatible: boolean;
   alsaCard?: string;
+  inUseByNodes?: string[];
 }
 
 export interface NodeValidationResult {
@@ -974,10 +975,11 @@ export async function validateAslNodeNumber(
  * Scans connected Linux USB sound cards from /sys/bus/usb/devices/* (and /proc/asound/cards)
  * to discover real chan_simpleusb `devstr` identifiers (e.g. "1-1.2:1.0") for CM108/CM119 FOBs.
  */
-export async function scanUsbAudioDevices(): Promise<{
+export async function scanUsbAudioDevices(pluginCfg?: Asl3PluginConfig): Promise<{
   devices: UsbAudioDeviceInfo[];
   scannedAt: string;
   source: string;
+  devstrBindings: Record<string, string[]>;
 }> {
   const usbRoot = '/sys/bus/usb/devices';
   const devices: UsbAudioDeviceInfo[] = [];
@@ -1045,6 +1047,15 @@ export async function scanUsbAudioDevices(): Promise<{
     }
   }
 
+  // Cross-reference USB devstr bindings from /etc/asterisk/simpleusb.conf & configured ASL3 nodes
+  const devstrBindings = collectSimpleUsbDevstrAssignments(pluginCfg);
+  for (const dev of devices) {
+    const owners = devstrBindings[dev.devstr] || [];
+    if (owners.length > 0) {
+      dev.inUseByNodes = owners;
+    }
+  }
+
   // Sort CM108-compatible devices first
   devices.sort((a, b) => Number(b.isCm108Compatible) - Number(a.isCm108Compatible) || a.devstr.localeCompare(b.devstr));
 
@@ -1052,6 +1063,392 @@ export async function scanUsbAudioDevices(): Promise<{
     devices,
     scannedAt: new Date().toISOString(),
     source: fs.existsSync(usbRoot) ? '/sys/bus/usb/devices' : 'unavailable',
+    devstrBindings,
+  };
+}
+
+const HOST_SIMPLEUSB_CONF_PATH = '/etc/asterisk/simpleusb.conf';
+
+function normalizeStanzaNodeNumber(stanzaHeader: string): string | null {
+  const clean = stanzaHeader.trim();
+  if (/^\d{4,7}$/.test(clean)) return clean;
+  const legacy = clean.match(/^usb_(\d{4,7})$/i);
+  return legacy ? legacy[1] : null;
+}
+
+/**
+ * Parse /etc/asterisk/simpleusb.conf stanzas and return a map of stanza -> devstr.
+ */
+export function parseSimpleUsbConfDevstrs(
+  confText: string
+): Map<string, { stanza: string; nodeNumber: string | null; devstr: string }> {
+  const result = new Map<string, { stanza: string; nodeNumber: string | null; devstr: string }>();
+  let currentStanza: string | null = null;
+  let currentDevstr = '';
+
+  const commit = () => {
+    if (!currentStanza || currentStanza.toLowerCase() === 'general') return;
+    result.set(currentStanza, {
+      stanza: currentStanza,
+      nodeNumber: normalizeStanzaNodeNumber(currentStanza),
+      devstr: currentDevstr,
+    });
+  };
+
+  for (const rawLine of confText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith(';') || line.startsWith('#')) continue;
+    const headerMatch = line.match(/^\[([a-zA-Z0-9_-]{1,32})\]/);
+    if (headerMatch) {
+      commit();
+      currentStanza = headerMatch[1];
+      currentDevstr = '';
+      continue;
+    }
+    if (!currentStanza || currentStanza.toLowerCase() === 'general') continue;
+    const kv = line.match(/^([a-zA-Z0-9_]+)\s*=\s*([^;#]*)/);
+    if (kv && kv[1].trim().toLowerCase() === 'devstr') {
+      currentDevstr = kv[2].trim();
+    }
+  }
+  commit();
+  return result;
+}
+
+/**
+ * Build map of devstr -> array of node numbers currently bound to that USB interface
+ * across both /etc/asterisk/simpleusb.conf and OverWatch ASL3 SimpleUSB nodes.
+ */
+export function collectSimpleUsbDevstrAssignments(
+  pluginCfg?: Asl3PluginConfig,
+  confPath = HOST_SIMPLEUSB_CONF_PATH
+): Record<string, string[]> {
+  const bindings = new Map<string, Set<string>>();
+  const addBinding = (devstr: string, owner: string) => {
+    const cleanDev = devstr.trim();
+    if (!cleanDev) return;
+    if (!bindings.has(cleanDev)) bindings.set(cleanDev, new Set());
+    bindings.get(cleanDev)!.add(owner);
+  };
+
+  if (fs.existsSync(confPath)) {
+    try {
+      const text = fs.readFileSync(confPath, 'utf-8');
+      const parsed = parseSimpleUsbConfDevstrs(text);
+      for (const entry of parsed.values()) {
+        if (entry.devstr) {
+          addBinding(entry.devstr, entry.nodeNumber || entry.stanza);
+        }
+      }
+    } catch {
+      // ignore unreadable host file
+    }
+  }
+
+  if (pluginCfg) {
+    for (const node of pluginCfg.nodes) {
+      if (node.channelDriver === 'SimpleUSB' && node.simpleUsb?.devstr?.trim()) {
+        addBinding(node.simpleUsb.devstr, node.nodeNumber);
+      }
+    }
+  }
+
+  const out: Record<string, string[]> = {};
+  for (const [devstr, owners] of bindings.entries()) {
+    out[devstr] = Array.from(owners).sort();
+  }
+  return out;
+}
+
+export function renderSimpleUsbStanzaLines(node: Asl3NodeEntry): string[] {
+  const su = node.simpleUsb;
+  const presetInfo = su.preset !== 'custom' ? SIMPLEUSB_PRESETS[su.preset].label : 'Custom Profile';
+  const lines: string[] = [
+    `; Node ${node.nodeNumber} — Preset: ${presetInfo}`,
+    `[${node.nodeNumber}]`,
+  ];
+  if (su.devstr) {
+    lines.push(`devstr = ${su.devstr}`);
+  } else {
+    lines.push(`; devstr = 1-1.2:1.0`);
+  }
+  lines.push(`carrierfrom = ${su.carrierfrom}`);
+  lines.push(`ctcssfrom = ${su.ctcssfrom}`);
+  lines.push(`invertptt = ${su.invertptt}`);
+  lines.push(`rxboost = ${su.rxboost}`);
+  lines.push(`plfilter = ${su.plfilter}${su.preset === 'shari' && su.plfilter === 0 ? ' ; handled by SA818' : ''}`);
+  lines.push(`deemphasis = ${su.deemphasis}`);
+  lines.push(`preemphasis = ${su.preemphasis}`);
+  lines.push(`rxmixerset = ${su.rxmixerset}`);
+  lines.push(`txmixaset = ${su.txmixaset}`);
+  lines.push(`txmixbset = ${su.txmixbset}`);
+  return lines;
+}
+
+function normalizeConfigHygiene(text: string): string {
+  const normalized = text
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return normalized ? `${normalized}\n` : '';
+}
+
+/**
+ * Remove [<nodeNumber>] (and legacy [usb_<nodeNumber>]) stanza and all associated keys,
+ * trimming any orphaned blank lines left behind.
+ */
+export function removeSimpleUsbStanzaFromText(
+  existingText: string,
+  nodeNumber: string
+): { nextText: string; removed: boolean } {
+  if (!/^\d{4,7}$/.test(nodeNumber)) {
+    return { nextText: existingText, removed: false };
+  }
+
+  const lines = existingText.replace(/\r\n/g, '\n').split('\n');
+  const out: string[] = [];
+  let skipping = false;
+  let removed = false;
+  const targetHeaders = new Set([nodeNumber.toLowerCase(), `usb_${nodeNumber}`.toLowerCase()]);
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    const headerMatch = trimmed.match(/^\[([a-zA-Z0-9_-]{1,32})\]/);
+
+    if (headerMatch) {
+      const stanzaName = headerMatch[1].toLowerCase();
+      if (targetHeaders.has(stanzaName)) {
+        skipping = true;
+        removed = true;
+        // Also remove immediately preceding OverWatch stanza comment if present
+        while (out.length > 0 && out[out.length - 1].trim().startsWith(`; Node ${nodeNumber}`)) {
+          out.pop();
+        }
+        continue;
+      } else {
+        skipping = false;
+      }
+    }
+
+    if (!skipping) {
+      out.push(raw);
+    }
+  }
+
+  if (!removed) {
+    return { nextText: existingText, removed: false };
+  }
+
+  return {
+    nextText: normalizeConfigHygiene(out.join('\n')),
+    removed: true,
+  };
+}
+
+/**
+ * Append [<nodeNumber>] stanza to simpleusb.conf if missing, or update/migrate an existing stanza
+ * while preserving all unrelated stanzas and comments.
+ */
+export function upsertSimpleUsbStanzaInText(
+  existingText: string,
+  node: Asl3NodeEntry,
+  options: { preserveExistingIfPresent?: boolean } = {}
+): { nextText: string; action: 'appended' | 'updated' | 'preserved' } {
+  const cleanExisting = existingText.replace(/\r\n/g, '\n');
+  const lines = cleanExisting.split('\n');
+  const targetHeaders = new Set([node.nodeNumber.toLowerCase(), `usb_${node.nodeNumber}`.toLowerCase()]);
+  const hasExisting = lines.some((l) => {
+    const m = l.trim().match(/^\[([a-zA-Z0-9_-]{1,32})\]/);
+    return Boolean(m && targetHeaders.has(m[1].toLowerCase()));
+  });
+
+  const stanzaBlock = renderSimpleUsbStanzaLines(node).join('\n');
+
+  if (!hasExisting) {
+    const base = cleanExisting.trim().length > 0 ? cleanExisting.trimEnd() : '[general]';
+    return {
+      nextText: normalizeConfigHygiene(`${base}\n\n${stanzaBlock}`),
+      action: 'appended',
+    };
+  }
+
+  if (options.preserveExistingIfPresent) {
+    // Update devstr inside existing stanza if specified, while keeping custom tuned levels intact
+    let inTarget = false;
+    let devstrUpdated = false;
+    const updatedLines: string[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      const raw = lines[i];
+      const trimmed = raw.trim();
+      const headerMatch = trimmed.match(/^\[([a-zA-Z0-9_-]{1,32})\]/);
+      if (headerMatch) {
+        if (inTarget && !devstrUpdated && node.simpleUsb.devstr) {
+          updatedLines.push(`devstr = ${node.simpleUsb.devstr}`);
+          devstrUpdated = true;
+        }
+        const name = headerMatch[1].toLowerCase();
+        inTarget = targetHeaders.has(name);
+        if (inTarget) {
+          // Standardize legacy [usb_<node>] header to [<node>]
+          updatedLines.push(`[${node.nodeNumber}]`);
+          continue;
+        }
+      }
+      if (inTarget && /^;?\s*devstr\s*=/i.test(trimmed) && node.simpleUsb.devstr) {
+        updatedLines.push(`devstr = ${node.simpleUsb.devstr}`);
+        devstrUpdated = true;
+        continue;
+      }
+      updatedLines.push(raw);
+    }
+    if (inTarget && !devstrUpdated && node.simpleUsb.devstr) {
+      updatedLines.push(`devstr = ${node.simpleUsb.devstr}`);
+    }
+    return {
+      nextText: normalizeConfigHygiene(updatedLines.join('\n')),
+      action: 'preserved',
+    };
+  }
+
+  // Replace existing stanza cleanly with the newly configured preset/parameters
+  const stripped = removeSimpleUsbStanzaFromText(cleanExisting, node.nodeNumber).nextText;
+  const base = stripped.trim().length > 0 ? stripped.trimEnd() : '[general]';
+  return {
+    nextText: normalizeConfigHygiene(`${base}\n\n${stanzaBlock}`),
+    action: 'updated',
+  };
+}
+
+function writeFileAtomicallyIfWritable(targetPath: string, content: string): { ok: boolean; reason?: string } {
+  const dir = path.dirname(targetPath);
+  if (!fs.existsSync(dir)) {
+    return { ok: false, reason: `Directory ${dir} does not exist on this host.` };
+  }
+  try {
+    fs.accessSync(dir, fs.constants.W_OK);
+    const tmp = `${targetPath}.overwatch.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, content, { encoding: 'utf-8', mode: 0o640 });
+    fs.renameSync(tmp, targetPath);
+    return { ok: true };
+  } catch (err) {
+    // Fallback: attempt direct write if target file itself is group-writable (e.g., asterisk group)
+    try {
+      fs.accessSync(targetPath, fs.constants.W_OK);
+      fs.writeFileSync(targetPath, content, { encoding: 'utf-8' });
+      return { ok: true };
+    } catch {
+      return {
+        ok: false,
+        reason: err instanceof Error ? err.message : `Cannot write ${targetPath}.`,
+      };
+    }
+  }
+}
+
+async function reloadAsteriskSimpleUsbAndRpt(): Promise<{ reloaded: boolean; output: string }> {
+  const asteriskBin = findBinaryOnPath('asterisk');
+  if (!asteriskBin.available || !asteriskBin.path) {
+    return {
+      reloaded: false,
+      output: 'Asterisk binary not installed on this host (reload skipped).',
+    };
+  }
+
+  const [susbRes, rptRes] = await Promise.all([
+    runFixedCommand(asteriskBin.path, ['-rx', 'module reload chan_simpleusb.so'], 5000),
+    runFixedCommand(asteriskBin.path, ['-rx', 'rpt reload'], 5000),
+  ]);
+
+  const combined = [susbRes.output, rptRes.output].filter(Boolean).join(' | ');
+  const reloaded =
+    (susbRes.ok || rptRes.ok) && !/Unable to connect to remote asterisk/i.test(combined);
+  return {
+    reloaded,
+    output: reloaded
+      ? 'Reloaded chan_simpleusb and app_rpt in Asterisk.'
+      : combined || 'Asterisk service not active; reload skipped.',
+  };
+}
+
+async function provisionHostSimpleUsbStanza(
+  node: Asl3NodeEntry,
+  options: { isNewlySimpleUsb: boolean }
+): Promise<{
+  action: 'appended' | 'updated' | 'preserved';
+  hostFileUpdated: boolean;
+  reloaded: boolean;
+  detail: string;
+}> {
+  const existingText = fs.existsSync(HOST_SIMPLEUSB_CONF_PATH)
+    ? fs.readFileSync(HOST_SIMPLEUSB_CONF_PATH, 'utf-8')
+    : '; Managed by OverWatch Radio Console\n[general]\n';
+
+  const { nextText, action } = upsertSimpleUsbStanzaInText(existingText, node, {
+    preserveExistingIfPresent: false,
+  });
+
+  const writeRes = writeFileAtomicallyIfWritable(HOST_SIMPLEUSB_CONF_PATH, nextText);
+  const reloadRes = writeRes.ok
+    ? await reloadAsteriskSimpleUsbAndRpt()
+    : { reloaded: false, output: 'Host /etc/asterisk/simpleusb.conf not writable on this host.' };
+
+  const verb =
+    action === 'appended'
+      ? `Provisioned new [${node.nodeNumber}] stanza`
+      : options.isNewlySimpleUsb
+      ? `Provisioned [${node.nodeNumber}] stanza`
+      : `Updated [${node.nodeNumber}] stanza`;
+
+  return {
+    action,
+    hostFileUpdated: writeRes.ok,
+    reloaded: reloadRes.reloaded,
+    detail: writeRes.ok
+      ? `${verb} in ${HOST_SIMPLEUSB_CONF_PATH}. ${reloadRes.output}`
+      : `${verb} in OverWatch ASL3 config (${HOST_SIMPLEUSB_CONF_PATH} skipped: ${writeRes.reason}).`,
+  };
+}
+
+async function cleanupHostSimpleUsbStanza(nodeNumber: string): Promise<{
+  removed: boolean;
+  hostFileUpdated: boolean;
+  reloaded: boolean;
+  detail: string;
+}> {
+  if (!fs.existsSync(HOST_SIMPLEUSB_CONF_PATH)) {
+    return {
+      removed: false,
+      hostFileUpdated: false,
+      reloaded: false,
+      detail: `Removed [${nodeNumber}] from OverWatch simpleusb.conf (${HOST_SIMPLEUSB_CONF_PATH} not present on this host).`,
+    };
+  }
+
+  const existingText = fs.readFileSync(HOST_SIMPLEUSB_CONF_PATH, 'utf-8');
+  const { nextText, removed } = removeSimpleUsbStanzaFromText(existingText, nodeNumber);
+  if (!removed) {
+    return {
+      removed: false,
+      hostFileUpdated: false,
+      reloaded: false,
+      detail: `No [${nodeNumber}] stanza present in ${HOST_SIMPLEUSB_CONF_PATH}.`,
+    };
+  }
+
+  const writeRes = writeFileAtomicallyIfWritable(HOST_SIMPLEUSB_CONF_PATH, nextText);
+  const reloadRes = writeRes.ok
+    ? await reloadAsteriskSimpleUsbAndRpt()
+    : { reloaded: false, output: 'Host /etc/asterisk/simpleusb.conf not writable on this host.' };
+
+  return {
+    removed: true,
+    hostFileUpdated: writeRes.ok,
+    reloaded: reloadRes.reloaded,
+    detail: writeRes.ok
+      ? `Permanently removed [${nodeNumber}] stanza from ${HOST_SIMPLEUSB_CONF_PATH} and trimmed blank lines. ${reloadRes.output}`
+      : `Removed [${nodeNumber}] from OverWatch simpleusb.conf (${HOST_SIMPLEUSB_CONF_PATH} skipped: ${writeRes.reason}).`,
   };
 }
 
@@ -1088,7 +1485,7 @@ function generateAllConfigFiles(params: {
       const port = node.usrpPort || 50001;
       rxChannel = `USRP/127.0.0.1:${port}:${port}`;
     } else if (node.channelDriver === 'SimpleUSB') {
-      rxChannel = `SimpleUSB/usb_${node.nodeNumber}`;
+      rxChannel = `SimpleUSB/${node.nodeNumber}`;
       hasSimpleUsb = true;
     }
 
@@ -1123,32 +1520,7 @@ function generateAllConfigFiles(params: {
     rptLines.push(``);
 
     if (node.channelDriver === 'SimpleUSB') {
-      const su = node.simpleUsb;
-      const presetInfo =
-        su.preset !== 'custom' ? SIMPLEUSB_PRESETS[su.preset].label : 'Custom Profile';
-      simpleUsbLines.push(`; Node ${node.nodeNumber} — Preset: ${presetInfo}`);
-      simpleUsbLines.push(`[usb_${node.nodeNumber}]`);
-      if (su.devstr) {
-        simpleUsbLines.push(`devstr = ${su.devstr}`);
-      } else {
-        simpleUsbLines.push(`; devstr = 1-1.2:1.0`);
-      }
-      simpleUsbLines.push(`carrierfrom = ${su.carrierfrom}`);
-      simpleUsbLines.push(`ctcssfrom = ${su.ctcssfrom}`);
-      simpleUsbLines.push(`invertptt = ${su.invertptt}`);
-      simpleUsbLines.push(`rxboost = ${su.rxboost}`);
-      simpleUsbLines.push(
-        `plfilter = ${su.plfilter}${su.preset === 'shari' && su.plfilter === 0 ? ' ; handled by SA818' : ''}`
-      );
-      simpleUsbLines.push(
-        `deemphasis = ${su.deemphasis}${su.preset === 'shari' && su.deemphasis === 0 ? ' ; handled by SA818' : ''}`
-      );
-      simpleUsbLines.push(
-        `preemphasis = ${su.preemphasis}${su.preset === 'shari' && su.preemphasis === 0 ? ' ; handled by SA818' : ''}`
-      );
-      simpleUsbLines.push(`rxmixerset = ${su.rxmixerset}`);
-      simpleUsbLines.push(`txmixaset = ${su.txmixaset}`);
-      simpleUsbLines.push(`txmixbset = ${su.txmixbset}`);
+      simpleUsbLines.push(...renderSimpleUsbStanzaLines(node));
       simpleUsbLines.push(``);
     }
   }
@@ -1411,7 +1783,7 @@ export const allstarlink3Plugin: PluginManifest = {
       const targets = audioRegistry.listTargets().filter((t) => t.pluginId === 'allstarlink3');
       const [preflight, usbScan] = await Promise.all([
         collectHostPreflight(),
-        scanUsbAudioDevices(),
+        scanUsbAudioDevices(pluginCfg),
       ]);
 
       const configs = generateAllConfigFiles({
@@ -1442,7 +1814,8 @@ export const allstarlink3Plugin: PluginManifest = {
     });
 
     router.get('/usb-devices', async (_req, res) => {
-      const scan = await scanUsbAudioDevices();
+      const pluginCfg = readPluginConfig(ctx);
+      const scan = await scanUsbAudioDevices(pluginCfg);
       res.json(scan);
     });
 
@@ -1526,6 +1899,24 @@ export const allstarlink3Plugin: PluginManifest = {
 
         const simpleUsb = sanitizeSimpleUsb(body.simpleUsb);
 
+        // Duplicate USB devstr conflict check across /etc/asterisk/simpleusb.conf & configured SimpleUSB nodes
+        if (channelDriver === 'SimpleUSB' && simpleUsb.devstr) {
+          const assignments = collectSimpleUsbDevstrAssignments(pluginCfg);
+          const conflictingNodes = (assignments[simpleUsb.devstr] || []).filter((n) => n !== nodeNumber);
+          if (conflictingNodes.length > 0 && body.confirmDevstrConflict !== true) {
+            res.status(409).json({
+              error: `USB interface ${simpleUsb.devstr} is already assigned to Node ${conflictingNodes.join(', ')}. Sharing a single USB audio interface across multiple nodes will cause audio and PTT contention.`,
+              code: 'DEVSTR_CONFLICT',
+              devstr: simpleUsb.devstr,
+              conflictingNodes,
+            });
+            return;
+          }
+        }
+
+        const wasSimpleUsb = existingNode?.channelDriver === 'SimpleUSB';
+        const isNowSimpleUsb = channelDriver === 'SimpleUSB';
+
         const nextEntry: Asl3NodeEntry = {
           nodeNumber,
           nodeType: validation.nodeType,
@@ -1550,6 +1941,41 @@ export const allstarlink3Plugin: PluginManifest = {
         pluginCfg.activeNodeNumber = nodeNumber;
 
         const { instance, configs } = syncPluginRuntime(ctx, pluginCfg);
+
+        let simpleUsbSync: {
+          action: 'provisioned' | 'removed' | 'none';
+          hostFileUpdated: boolean;
+          reloaded: boolean;
+          detail: string;
+        } = {
+          action: 'none',
+          hostFileUpdated: false,
+          reloaded: false,
+          detail: '',
+        };
+
+        if (isNowSimpleUsb) {
+          const prov = await provisionHostSimpleUsbStanza(nextEntry, {
+            isNewlySimpleUsb: !wasSimpleUsb,
+          });
+          simpleUsbSync = {
+            action: 'provisioned',
+            hostFileUpdated: prov.hostFileUpdated,
+            reloaded: prov.reloaded,
+            detail: prov.detail,
+          };
+          ctx.appendJournal(instance.unitName, 'INFO', prov.detail);
+        } else if (wasSimpleUsb && !isNowSimpleUsb) {
+          const clean = await cleanupHostSimpleUsbStanza(nodeNumber);
+          simpleUsbSync = {
+            action: 'removed',
+            hostFileUpdated: clean.hostFileUpdated,
+            reloaded: clean.reloaded,
+            detail: clean.detail,
+          };
+          ctx.appendJournal(instance.unitName, 'WARN', clean.detail);
+        }
+
         ctx.appendJournal(
           instance.unitName,
           'INFO',
@@ -1566,24 +1992,26 @@ export const allstarlink3Plugin: PluginManifest = {
           validation,
           pluginConfig: toPublicPluginConfig(pluginCfg),
           configs,
+          simpleUsbSync,
         });
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save ASL3 node.' });
       }
     });
 
-    router.delete('/nodes/:nodeNumber', (req, res) => {
+    router.delete('/nodes/:nodeNumber', async (req, res) => {
       const target = String(req.params.nodeNumber || '').trim();
       const pluginCfg = readPluginConfig(ctx);
       if (pluginCfg.nodes.length <= 1) {
         res.status(400).json({ error: 'At least one ASL3 node must remain configured.' });
         return;
       }
-      const nextNodes = pluginCfg.nodes.filter((n) => n.nodeNumber !== target);
-      if (nextNodes.length === pluginCfg.nodes.length) {
+      const deletedNode = pluginCfg.nodes.find((n) => n.nodeNumber === target);
+      if (!deletedNode) {
         res.status(404).json({ error: `Node ${target} not found.` });
         return;
       }
+      const nextNodes = pluginCfg.nodes.filter((n) => n.nodeNumber !== target);
       pluginCfg.nodes = nextNodes;
       if (pluginCfg.activeNodeNumber === target) {
         pluginCfg.activeNodeNumber = nextNodes[0].nodeNumber;
@@ -1602,8 +2030,32 @@ export const allstarlink3Plugin: PluginManifest = {
       }
 
       const { instance, configs } = syncPluginRuntime(ctx, pluginCfg);
+
+      let simpleUsbSync: {
+        action: 'removed' | 'none';
+        hostFileUpdated: boolean;
+        reloaded: boolean;
+        detail: string;
+      } = {
+        action: 'none',
+        hostFileUpdated: false,
+        reloaded: false,
+        detail: '',
+      };
+
+      if (deletedNode.channelDriver === 'SimpleUSB') {
+        const clean = await cleanupHostSimpleUsbStanza(target);
+        simpleUsbSync = {
+          action: 'removed',
+          hostFileUpdated: clean.hostFileUpdated,
+          reloaded: clean.reloaded,
+          detail: clean.detail,
+        };
+        ctx.appendJournal(instance.unitName, 'WARN', clean.detail);
+      }
+
       ctx.appendJournal(instance.unitName, 'INFO', `Removed ASL3 node ${target} from configuration.`);
-      res.json({ ok: true, pluginConfig: toPublicPluginConfig(pluginCfg), configs });
+      res.json({ ok: true, pluginConfig: toPublicPluginConfig(pluginCfg), configs, simpleUsbSync });
     });
 
     router.put('/settings', (req, res) => {

@@ -717,15 +717,19 @@ export const SimpleUsbTunePanel: React.FC<SimpleUsbTunePanelProps> = ({
           <div className="flex gap-2">
             <select
               value={status.activeDevice}
-              disabled={busy !== null}
+              disabled={busy !== null || status.devices.length === 0}
               onChange={(e) => void handleSwitchDevice(e.target.value)}
-              className="flex-1 h-9 px-3 text-xs font-mono bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md text-slate-900 dark:text-[#E6EDF3]"
+              className="flex-1 h-9 px-3 text-xs font-mono bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md text-slate-900 dark:text-[#E6EDF3] disabled:opacity-60"
             >
-              {status.devices.map((d) => (
-                <option key={d.device} value={d.device}>
-                  [{d.device}] {d.label}
-                </option>
-              ))}
+              {status.devices.length === 0 ? (
+                <option value="">No SimpleUSB nodes configured — select SimpleUSB driver in ASL3 Node Config</option>
+              ) : (
+                status.devices.map((d) => (
+                  <option key={d.device} value={d.device}>
+                    [{d.device}] {d.label}
+                  </option>
+                ))
+              )}
             </select>
           </div>
 

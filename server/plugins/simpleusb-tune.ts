@@ -400,6 +400,10 @@ class SimpleUsbTuneRuntime {
       for (const nodeNum of nodeMatches) {
         const conf = confStanzas.get(nodeNum) || confStanzas.get(`usb_${nodeNum}`);
         const aslNode = aslNodes.find((n) => n.nodeNumber === nodeNum);
+        // Skip local nodes explicitly configured as non-SimpleUSB (USRP / DAHDI) unless a simpleusb.conf stanza exists
+        if (!conf && aslNode && aslNode.channelDriver !== 'SimpleUSB') {
+          continue;
+        }
         const stanzaName = conf?.stanza || nodeNum;
         if (!discovered.has(stanzaName)) {
           discovered.set(stanzaName, {
@@ -438,18 +442,16 @@ class SimpleUsbTuneRuntime {
       }
     }
 
-    // 3. Include OverWatch ASL3 configured nodes (SimpleUSB first, then any configured node)
-    const sortedAslNodes = [...aslNodes].sort((a, b) =>
-      a.channelDriver === 'SimpleUSB' && b.channelDriver !== 'SimpleUSB' ? -1 : 1
-    );
-    for (const node of sortedAslNodes) {
+    // 3. Include OverWatch ASL3 nodes explicitly configured with the SimpleUSB driver
+    const simpleUsbAslNodes = aslNodes.filter((n) => n.channelDriver === 'SimpleUSB');
+    for (const node of simpleUsbAslNodes) {
       const stanza = node.nodeNumber;
       if (!isValidDeviceStanza(stanza)) continue;
       if (!discovered.has(stanza)) {
         discovered.set(stanza, {
           device: stanza,
           nodeNumber: node.nodeNumber,
-          label: `${node.label}${node.channelDriver !== 'SimpleUSB' ? ` (${node.channelDriver})` : ''}`,
+          label: node.label || `SimpleUSB Node ${node.nodeNumber}`,
           devstr: node.simpleUsb?.devstr || '',
           source: 'asl3-config',
         });
@@ -461,24 +463,19 @@ class SimpleUsbTuneRuntime {
       }
     }
 
-    // Fallback default if no nodes exist at all
-    if (discovered.size === 0) {
-      discovered.set('1999', {
-        device: '1999',
-        nodeNumber: '1999',
-        label: 'Default SimpleUSB Node 1999',
-        devstr: '',
-        source: 'asl3-config',
-      });
-      if (!this.savedByDevice.has('1999')) {
-        this.savedByDevice.set('1999', defaultTuneParams());
-        this.liveByDevice.set('1999', defaultTuneParams());
+    // Prune stale devices whose simpleusb.conf stanza was removed or whose driver was switched away from SimpleUSB
+    for (const cachedKey of Array.from(this.savedByDevice.keys())) {
+      if (!discovered.has(cachedKey)) {
+        this.savedByDevice.delete(cachedKey);
+        this.liveByDevice.delete(cachedKey);
       }
     }
 
     this.devices = Array.from(discovered.values());
     if (liveActive && discovered.has(liveActive)) {
       this.activeDevice = liveActive;
+    } else if (this.devices.length === 0) {
+      this.activeDevice = '';
     } else if (!this.activeDevice || !discovered.has(this.activeDevice)) {
       this.activeDevice = this.devices[0].device;
     }
@@ -513,9 +510,9 @@ class SimpleUsbTuneRuntime {
     if (found) return found;
     return (
       this.devices[0] || {
-        device: '1999',
-        nodeNumber: '1999',
-        label: 'Default SimpleUSB Node 1999',
+        device: '',
+        nodeNumber: null,
+        label: 'No SimpleUSB devices configured',
         devstr: '',
         source: 'asl3-config',
       }
