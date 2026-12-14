@@ -510,9 +510,9 @@ async function startServer() {
     }
   });
 
-  // Allowlisted static documentation (LICENSE.md & CREDITS.md)
+  // Allowlisted static documentation (LICENSE.md, CREDITS.md, INSTALL.md & install.sh)
   coreRouter.get('/docs', (_req, res) => {
-    const readRootDoc = (filename: 'LICENSE.md' | 'CREDITS.md'): string => {
+    const readRootDoc = (filename: 'LICENSE.md' | 'CREDITS.md' | 'INSTALL.md' | 'install.sh'): string => {
       const target = path.resolve(process.cwd(), filename);
       return fs.existsSync(target) ? fs.readFileSync(target, 'utf-8') : '';
     };
@@ -520,6 +520,8 @@ async function startServer() {
       licenseName: 'GNU General Public License v3.0 (GPL-3.0-or-later)',
       licenseText: readRootDoc('LICENSE.md'),
       creditsText: readRootDoc('CREDITS.md'),
+      installGuideText: readRootDoc('INSTALL.md'),
+      installScriptText: readRootDoc('install.sh'),
     });
   });
 

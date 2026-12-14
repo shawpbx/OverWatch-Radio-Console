@@ -463,7 +463,7 @@ export default function App() {
               : 'text-slate-500 dark:text-[#7B8899] hover:text-slate-900 dark:hover:text-[#E6EDF3]'
           }`}
         >
-          Credits &amp; GPLv3 License
+          Install Guide, Credits &amp; GPLv3
         </button>
       </div>
     </div>

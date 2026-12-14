@@ -62,6 +62,22 @@ sudo apt install asl3 asl3-update-nodelist
 
 ---
 
+## Automated Debian 13 (Trixie) Installation (`install.sh`)
+
+For full step-by-step instructions, CLI flags, firewall ports, Caddy HTTPS setup, and troubleshooting, see **[`INSTALL.md`](./INSTALL.md)**.
+
+```bash
+chmod +x install.sh
+
+# Core Console + AllStarLink 3 (Debian 13) + Caddy LAN HTTPS
+sudo ./install.sh --with-asl3 --with-caddy
+
+# Or with a public domain for automatic Let's Encrypt HTTPS
+sudo ./install.sh --with-asl3 --domain radio.example.org
+```
+
+---
+
 ## Running Locally & Deployment
 
 ### Environment Variables

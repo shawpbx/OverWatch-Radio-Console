@@ -1,0 +1,550 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# OverWatch Radio Console — Debian 13 (Trixie) Automated Installer
+# License: GNU General Public License v3.0 (GPL-3.0-or-later)
+#
+# Installs and configures:
+#   1. System dependencies & Node.js 22 LTS (NodeSource or Debian repo)
+#   2. OverWatch Radio Console into /opt/overwatch with /opt/overwatch/instances
+#   3. Dedicated least-privilege system user (`overwatch`) & hardened systemd unit
+#   4. (Optional: --with-asl3) Official AllStarLink 3 Debian 13 packages
+#      (asl3 + asl3-update-nodelist)
+#   5. (Optional: --with-caddy) Caddy Web Server HTTPS reverse proxy (port 443 -> 3000)
+#
+# Usage:
+#   sudo bash install.sh [OPTIONS]
+#
+# Options:
+#   --install-dir <path>   Application root (default: /opt/overwatch)
+#   --source-dir <path>    Local OverWatch source directory (default: directory of install.sh)
+#   --repo-url <url>       Git repository URL if installing without local source files
+#   --branch <name>        Git branch when using --repo-url (default: main)
+#   --with-asl3            Install AllStarLink 3 (asl3 + asl3-update-nodelist) for Debian 13
+#   --with-caddy           Install and configure Caddy HTTPS reverse proxy
+#   --domain <host>        Public FQDN or LAN hostname for Caddy (default: LAN self-signed TLS)
+#   --enable-sudoers       Install scoped /etc/sudoers.d/overwatch for systemd/ASL3 control
+#   --skip-os-check        Bypass Debian 13 (Trixie) OS check
+#   --uninstall            Stop and remove OverWatch systemd service (preserves data backups)
+#   -h, --help             Show this help message
+# ==============================================================================
+
+set -euo pipefail
+umask 027
+
+# Defaults
+INSTALL_DIR="/opt/overwatch"
+INSTANCE_ROOT="/opt/overwatch/instances"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SOURCE_DIR="${SCRIPT_DIR}"
+REPO_URL=""
+GIT_BRANCH="main"
+SERVICE_USER="overwatch"
+SERVICE_NAME="overwatch-console"
+APP_PORT="3000"
+WITH_ASL3=0
+WITH_CADDY=0
+CADDY_DOMAIN=""
+ENABLE_SUDOERS=0
+SKIP_OS_CHECK=0
+UNINSTALL=0
+
+TMP_DIR=""
+cleanup() {
+  if [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]]; then
+    rm -rf "${TMP_DIR}"
+  fi
+}
+trap cleanup EXIT
+
+# Colors (disabled when non-TTY)
+if [[ -t 1 ]]; then
+  C_BLUE='\033[1;34m'
+  C_GREEN='\033[1;32m'
+  C_YELLOW='\033[1;33m'
+  C_RED='\033[1;31m'
+  C_RESET='\033[0m'
+else
+  C_BLUE='' C_GREEN='' C_YELLOW='' C_RED='' C_RESET=''
+fi
+
+log_info()  { printf "%b[INFO]%b  %s\n" "${C_BLUE}" "${C_RESET}" "$*"; }
+log_ok()    { printf "%b[OK]%b    %s\n" "${C_GREEN}" "${C_RESET}" "$*"; }
+log_warn()  { printf "%b[WARN]%b  %s\n" "${C_YELLOW}" "${C_RESET}" "$*"; }
+log_err()   { printf "%b[ERROR]%b %s\n" "${C_RED}" "${C_RESET}" "$*" >&2; }
+
+usage() {
+  sed -n '2,31p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  exit 0
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --install-dir)
+        [[ $# -ge 2 ]] || { log_err "--install-dir requires a path"; exit 1; }
+        INSTALL_DIR="$2"
+        INSTANCE_ROOT="${INSTALL_DIR}/instances"
+        shift 2
+        ;;
+      --source-dir)
+        [[ $# -ge 2 ]] || { log_err "--source-dir requires a path"; exit 1; }
+        SOURCE_DIR="$2"
+        shift 2
+        ;;
+      --repo-url)
+        [[ $# -ge 2 ]] || { log_err "--repo-url requires a URL"; exit 1; }
+        REPO_URL="$2"
+        shift 2
+        ;;
+      --branch)
+        [[ $# -ge 2 ]] || { log_err "--branch requires a branch name"; exit 1; }
+        GIT_BRANCH="$2"
+        shift 2
+        ;;
+      --with-asl3)
+        WITH_ASL3=1
+        shift
+        ;;
+      --with-caddy)
+        WITH_CADDY=1
+        shift
+        ;;
+      --domain)
+        [[ $# -ge 2 ]] || { log_err "--domain requires a hostname"; exit 1; }
+        CADDY_DOMAIN="$2"
+        WITH_CADDY=1
+        shift 2
+        ;;
+      --enable-sudoers)
+        ENABLE_SUDOERS=1
+        shift
+        ;;
+      --skip-os-check)
+        SKIP_OS_CHECK=1
+        shift
+        ;;
+      --uninstall)
+        UNINSTALL=1
+        shift
+        ;;
+      -h|--help)
+        usage
+        ;;
+      *)
+        log_err "Unknown option: $1 (use --help for usage)"
+        exit 1
+        ;;
+    esac
+  done
+}
+
+validate_inputs() {
+  if [[ ${EUID} -ne 0 ]]; then
+    log_err "This installer must be run as root (e.g., sudo bash install.sh)."
+    exit 1
+  fi
+
+  # Validate install directory path (absolute, no traversal, safe characters)
+  if [[ ! "${INSTALL_DIR}" =~ ^/[A-Za-z0-9._/-]+$ ]] || [[ "${INSTALL_DIR}" == *".."* ]] || [[ "${INSTALL_DIR}" == "/" ]]; then
+    log_err "Invalid --install-dir path: ${INSTALL_DIR}"
+    exit 1
+  fi
+
+  if [[ -n "${CADDY_DOMAIN}" && ! "${CADDY_DOMAIN}" =~ ^[A-Za-z0-9][A-Za-z0-9.-]{0,251}[A-Za-z0-9]$ ]]; then
+    log_err "Invalid --domain value: ${CADDY_DOMAIN}"
+    exit 1
+  fi
+
+  if [[ -n "${REPO_URL}" && ! "${REPO_URL}" =~ ^https://[A-Za-z0-9._/@:-]+$ ]]; then
+    log_err "Invalid --repo-url (must be an https:// Git URL): ${REPO_URL}"
+    exit 1
+  fi
+}
+
+check_os() {
+  if [[ ! -r /etc/os-release ]]; then
+    log_err "Cannot read /etc/os-release."
+    exit 1
+  fi
+  # shellcheck disable=SC1091
+  source /etc/os-release
+
+  log_info "Detected OS: ${PRETTY_NAME:-Unknown} (ID=${ID:-unknown}, VERSION_CODENAME=${VERSION_CODENAME:-unknown})"
+
+  if [[ "${SKIP_OS_CHECK}" -eq 0 ]]; then
+    if [[ "${ID:-}" != "debian" || "${VERSION_CODENAME:-}" != "trixie" ]]; then
+      log_warn "OverWatch Radio Console + ASL3 targets Debian 13 (Trixie)."
+      if [[ "${WITH_ASL3}" -eq 1 ]]; then
+        log_err "Refusing to install Debian 13 ASL3 packages on ${PRETTY_NAME:-non-Trixie OS}. Pass --skip-os-check to override."
+        exit 1
+      fi
+      log_warn "Continuing core installation on ${PRETTY_NAME:-this OS}; pass --skip-os-check to silence this notice."
+    fi
+  fi
+}
+
+uninstall_overwatch() {
+  log_info "Stopping and disabling ${SERVICE_NAME}.service..."
+  systemctl disable --now "${SERVICE_NAME}.service" 2>/dev/null || true
+  rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
+  rm -f "/etc/sudoers.d/overwatch"
+  systemctl daemon-reload
+
+  log_ok "Service ${SERVICE_NAME} removed."
+  log_warn "Application files and saved state in ${INSTALL_DIR} were preserved."
+  log_info "To remove all files permanently, run: sudo rm -rf ${INSTALL_DIR}"
+  exit 0
+}
+
+install_base_packages() {
+  log_info "Installing base system packages..."
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -y
+  apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    wget \
+    gnupg \
+    git \
+    rsync \
+    iproute2 \
+    usbutils \
+    alsa-utils \
+    build-essential \
+    python3
+  log_ok "Base system packages ready."
+}
+
+install_nodejs() {
+  local need_node=1
+  if command -v node >/dev/null 2>&1; then
+    local major
+    major="$(node -v | sed -E 's/^v([0-9]+).*/\1/')"
+    if [[ "${major}" -ge 20 ]]; then
+      log_ok "Found Node.js $(node -v) (meets >= v20 requirement)."
+      need_node=0
+    else
+      log_warn "Found older Node.js $(node -v); upgrading to Node.js 22 LTS..."
+    fi
+  fi
+
+  if [[ "${need_node}" -eq 1 ]]; then
+    log_info "Installing Node.js 22 LTS via NodeSource APT repository..."
+    install -d -m 0755 /etc/apt/keyrings
+    curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+      | gpg --dearmor --yes -o /etc/apt/keyrings/nodesource.gpg
+    chmod 0644 /etc/apt/keyrings/nodesource.gpg
+    cat >/etc/apt/sources.list.d/nodesource.list <<'EOF'
+deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main
+EOF
+    apt-get update -y
+    apt-get install -y nodejs
+    log_ok "Installed Node.js $(node -v) and npm $(npm -v)."
+  fi
+}
+
+install_asl3() {
+  log_info "Installing AllStarLink 3 (ASL3) for Debian 13 (Trixie)..."
+  TMP_DIR="$(mktemp -d)"
+  local deb_file="${TMP_DIR}/asl-apt-repos.deb13_all.deb"
+
+  wget -q --show-progress -O "${deb_file}" \
+    "https://repo.allstarlink.org/public/asl-apt-repos.deb13_all.deb"
+  dpkg -i "${deb_file}"
+  apt-get update -y
+  DEBIAN_FRONTEND=noninteractive apt-get install -y asl3 asl3-update-nodelist
+
+  log_ok "Installed asl3 and asl3-update-nodelist."
+}
+
+create_service_user() {
+  if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
+    log_info "Creating dedicated system user '${SERVICE_USER}'..."
+    useradd --system \
+      --home-dir "${INSTALL_DIR}" \
+      --no-create-home \
+      --shell /usr/sbin/nologin \
+      "${SERVICE_USER}"
+  else
+    log_ok "System user '${SERVICE_USER}' already exists."
+  fi
+
+  # Add to audio/plugdev/dialout groups if present (for USB CM108 / serial radio interfaces)
+  for grp in audio plugdev dialout asterisk; do
+    if getent group "${grp}" >/dev/null 2>&1; then
+      usermod -aG "${grp}" "${SERVICE_USER}" || true
+    fi
+  done
+}
+
+deploy_application_files() {
+  log_info "Preparing ${INSTALL_DIR} and ${INSTANCE_ROOT}..."
+  install -d -m 0750 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${INSTALL_DIR}"
+  install -d -m 0750 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${INSTANCE_ROOT}"
+  install -d -m 0750 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${INSTALL_DIR}/data"
+
+  local app_dir="${INSTALL_DIR}/app"
+  install -d -m 0755 "${app_dir}"
+
+  if [[ -n "${REPO_URL}" ]]; then
+    log_info "Cloning OverWatch Radio Console from ${REPO_URL} (branch: ${GIT_BRANCH})..."
+    TMP_DIR="${TMP_DIR:-$(mktemp -d)}"
+    git clone --depth 1 --branch "${GIT_BRANCH}" "${REPO_URL}" "${TMP_DIR}/repo"
+    SOURCE_DIR="${TMP_DIR}/repo"
+  fi
+
+  if [[ ! -f "${SOURCE_DIR}/package.json" || ! -f "${SOURCE_DIR}/server.ts" ]]; then
+    log_err "Could not find package.json and server.ts in ${SOURCE_DIR}."
+    log_err "Run install.sh from the OverWatch Radio Console repository directory, or pass --source-dir / --repo-url."
+    exit 1
+  fi
+
+  if [[ "$(realpath "${SOURCE_DIR}")" != "$(realpath "${app_dir}")" ]]; then
+    log_info "Syncing application source from ${SOURCE_DIR} to ${app_dir}..."
+    rsync -a --delete \
+      --exclude 'node_modules' \
+      --exclude 'dist' \
+      --exclude 'data' \
+      --exclude '.env' \
+      --exclude '.git' \
+      "${SOURCE_DIR}/" "${app_dir}/"
+  fi
+
+  # Link persistent data directory so upgrades preserve state
+  if [[ ! -L "${app_dir}/data" ]]; then
+    rm -rf "${app_dir}/data"
+    ln -s "${INSTALL_DIR}/data" "${app_dir}/data"
+  fi
+
+  # Create .env if not already present (never overwrite existing operator secrets)
+  local env_file="${INSTALL_DIR}/.env"
+  if [[ ! -f "${env_file}" ]]; then
+    log_info "Creating ${env_file}..."
+    cat >"${env_file}" <<EOF
+# OverWatch Radio Console Environment Configuration
+NODE_ENV=production
+OVERWATCH_INSTANCE_ROOT=${INSTANCE_ROOT}
+
+# Optional: Set a fixed admin passcode here to override the first-run WebUI setup.
+# Leave blank to claim your admin username and password in the browser on first visit.
+OVERWATCH_ADMIN_PASSWORD=
+EOF
+    chmod 0600 "${env_file}"
+  else
+    log_ok "Preserving existing ${env_file}."
+  fi
+
+  chown -R "${SERVICE_USER}:${SERVICE_USER}" "${INSTALL_DIR}"
+
+  log_info "Installing Node.js dependencies and building production WebUI..."
+  if [[ -f "${app_dir}/package-lock.json" ]]; then
+    su -s /bin/bash "${SERVICE_USER}" -c "cd '${app_dir}' && npm ci"
+  else
+    su -s /bin/bash "${SERVICE_USER}" -c "cd '${app_dir}' && npm install"
+  fi
+  su -s /bin/bash "${SERVICE_USER}" -c "cd '${app_dir}' && npm run build"
+
+  log_ok "Production build complete."
+}
+
+configure_sudoers() {
+  if [[ "${ENABLE_SUDOERS}" -eq 0 ]]; then
+    return 0
+  fi
+
+  log_info "Installing scoped least-privilege sudoers policy at /etc/sudoers.d/overwatch..."
+  local sudoers_tmp
+  TMP_DIR="${TMP_DIR:-$(mktemp -d)}"
+  sudoers_tmp="${TMP_DIR}/overwatch.sudoers"
+
+  cat >"${sudoers_tmp}" <<EOF
+# Scoped least-privilege rules for OverWatch Radio Console
+Defaults:${SERVICE_USER} !requiretty
+${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl start overwatch-*
+${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl stop overwatch-*
+${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart overwatch-*
+${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl enable overwatch-*
+${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl disable overwatch-*
+${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl status overwatch-*
+${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl start asterisk
+${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl stop asterisk
+${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart asterisk
+${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/journalctl -u overwatch-* *
+${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/asl3-update-nodelist
+EOF
+
+  if command -v visudo >/dev/null 2>&1; then
+    visudo -cf "${sudoers_tmp}"
+  fi
+  install -m 0440 -o root -g root "${sudoers_tmp}" /etc/sudoers.d/overwatch
+  log_ok "Scoped sudoers rules installed and validated."
+}
+
+install_systemd_service() {
+  log_info "Writing hardened systemd unit /etc/systemd/system/${SERVICE_NAME}.service..."
+  local no_new_privs="true"
+  if [[ "${ENABLE_SUDOERS}" -eq 1 ]]; then
+    # sudo requires setuid; keep all other filesystem/kernel hardening enabled
+    no_new_privs="false"
+  fi
+
+  cat >"/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
+[Unit]
+Description=OverWatch Radio Console (Core WebUI & Port Broker)
+Documentation=file://${INSTALL_DIR}/app/INSTALL.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+WorkingDirectory=${INSTALL_DIR}/app
+EnvironmentFile=${INSTALL_DIR}/.env
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/npm start
+Restart=on-failure
+RestartSec=3
+
+# Security Hardening
+NoNewPrivileges=${no_new_privs}
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=${INSTALL_DIR} ${INSTANCE_ROOT}
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable --now "${SERVICE_NAME}.service"
+
+  # Wait briefly for HTTP port 3000 to respond
+  local retries=15
+  while [[ ${retries} -gt 0 ]]; do
+    if curl -fsS "http://127.0.0.1:${APP_PORT}/api/auth/session" >/dev/null 2>&1; then
+      log_ok "${SERVICE_NAME}.service is active and responding on http://127.0.0.1:${APP_PORT}"
+      return 0
+    fi
+    sleep 1
+    retries=$((retries - 1))
+  done
+
+  log_warn "${SERVICE_NAME}.service started, but health check timed out. Inspect logs with:"
+  log_warn "  sudo journalctl -u ${SERVICE_NAME} -n 50 --no-pager"
+}
+
+install_caddy() {
+  log_info "Installing Caddy Web Server for HTTPS reverse proxy..."
+  DEBIAN_FRONTEND=noninteractive apt-get install -y caddy
+
+  local site_block
+  if [[ -n "${CADDY_DOMAIN}" ]]; then
+    log_info "Configuring Caddy automatic HTTPS for domain: ${CADDY_DOMAIN}"
+    site_block="${CADDY_DOMAIN} {
+    reverse_proxy 127.0.0.1:${APP_PORT} {
+        flush_interval -1
+    }
+}"
+  else
+    log_info "Configuring Caddy LAN HTTPS with local internal TLS certificate (port 443)..."
+    site_block=":443 {
+    tls internal
+    reverse_proxy 127.0.0.1:${APP_PORT} {
+        flush_interval -1
+    }
+}"
+  fi
+
+  install -d -m 0755 /etc/caddy/conf.d
+  printf "%s\n" "${site_block}" >/etc/caddy/conf.d/overwatch.caddy
+
+  if ! grep -q "import /etc/caddy/conf.d/\*.caddy" /etc/caddy/Caddyfile 2>/dev/null; then
+    if [[ -f /etc/caddy/Caddyfile ]]; then
+      cp /etc/caddy/Caddyfile "/etc/caddy/Caddyfile.bak.$(date +%Y%m%d%H%M%S)"
+    fi
+    cat >/etc/caddy/Caddyfile <<'EOF'
+# Managed by OverWatch Radio Console installer
+import /etc/caddy/conf.d/*.caddy
+EOF
+  fi
+
+  caddy validate --config /etc/caddy/Caddyfile
+  systemctl enable --now caddy
+  systemctl reload caddy
+  log_ok "Caddy HTTPS reverse proxy is active."
+}
+
+print_summary() {
+  local host_ip
+  host_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  host_ip="${host_ip:-127.0.0.1}"
+
+  echo ""
+  echo "=============================================================================="
+  echo "  OverWatch Radio Console — Installation Complete"
+  echo "=============================================================================="
+  echo "  Install Directory : ${INSTALL_DIR}/app"
+  echo "  Instance Root     : ${INSTANCE_ROOT}"
+  echo "  Environment File  : ${INSTALL_DIR}/.env"
+  echo "  Systemd Service   : ${SERVICE_NAME}.service"
+  if [[ "${WITH_ASL3}" -eq 1 ]]; then
+    echo "  AllStarLink 3     : Installed (asl3 + asl3-update-nodelist)"
+  fi
+  if [[ "${WITH_CADDY}" -eq 1 ]]; then
+    if [[ -n "${CADDY_DOMAIN}" ]]; then
+      echo "  Web Console URL   : https://${CADDY_DOMAIN}"
+    else
+      echo "  Web Console URL   : https://${host_ip}  (self-signed LAN TLS via Caddy)"
+    fi
+  else
+    echo "  Local Console URL : http://127.0.0.1:${APP_PORT}"
+    echo "  NOTE: OverWatch uses Secure session cookies. For remote/LAN access,"
+    echo "        re-run with --with-caddy (or --domain your.domain.com) for HTTPS."
+  fi
+  echo ""
+  echo "  Next Steps:"
+  echo "    1. Open the Web Console URL in your browser."
+  echo "    2. Complete the one-time First-Run Admin Setup to set your credentials."
+  echo "    3. Configure Station Identity (Callsign & ZIP auto-lookup) and ASL3 nodes."
+  echo ""
+  echo "  Useful Commands:"
+  echo "    sudo systemctl status ${SERVICE_NAME}"
+  echo "    sudo journalctl -u ${SERVICE_NAME} -f"
+  echo "=============================================================================="
+}
+
+main() {
+  parse_args "$@"
+  validate_inputs
+
+  if [[ "${UNINSTALL}" -eq 1 ]]; then
+    uninstall_overwatch
+  fi
+
+  check_os
+  install_base_packages
+  install_nodejs
+
+  if [[ "${WITH_ASL3}" -eq 1 ]]; then
+    install_asl3
+  fi
+
+  create_service_user
+  deploy_application_files
+  configure_sudoers
+  install_systemd_service
+
+  if [[ "${WITH_CADDY}" -eq 1 ]]; then
+    install_caddy
+  fi
+
+  print_summary
+}
+
+main "$@"
