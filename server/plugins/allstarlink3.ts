@@ -1068,6 +1068,8 @@ export async function scanUsbAudioDevices(pluginCfg?: Asl3PluginConfig): Promise
 }
 
 const HOST_SIMPLEUSB_CONF_PATH = '/etc/asterisk/simpleusb.conf';
+const HOST_RPT_CONF_PATH = '/etc/asterisk/rpt.conf';
+const HOST_IAX_CONF_PATH = '/etc/asterisk/iax.conf';
 
 function normalizeStanzaNodeNumber(stanzaHeader: string): string | null {
   const clean = stanzaHeader.trim();
@@ -1356,99 +1358,412 @@ async function reloadAsteriskSimpleUsbAndRpt(): Promise<{ reloaded: boolean; out
     };
   }
 
-  const [susbRes, rptRes] = await Promise.all([
+  const [susbRes, iaxRes, rptRes] = await Promise.all([
     runFixedCommand(asteriskBin.path, ['-rx', 'module reload chan_simpleusb.so'], 5000),
+    runFixedCommand(asteriskBin.path, ['-rx', 'iax2 reload'], 5000),
     runFixedCommand(asteriskBin.path, ['-rx', 'rpt reload'], 5000),
   ]);
 
-  const combined = [susbRes.output, rptRes.output].filter(Boolean).join(' | ');
+  const combined = [susbRes.output, iaxRes.output, rptRes.output].filter(Boolean).join(' | ');
   const reloaded =
-    (susbRes.ok || rptRes.ok) && !/Unable to connect to remote asterisk/i.test(combined);
+    (susbRes.ok || iaxRes.ok || rptRes.ok) && !/Unable to connect to remote asterisk/i.test(combined);
   return {
     reloaded,
     output: reloaded
-      ? 'Reloaded chan_simpleusb and app_rpt in Asterisk.'
+      ? 'Reloaded chan_simpleusb, iax2, and app_rpt in Asterisk.'
       : combined || 'Asterisk service not active; reload skipped.',
   };
 }
 
-async function provisionHostSimpleUsbStanza(
+export function renderRptNodeStanzaLines(
   node: Asl3NodeEntry,
-  options: { isNewlySimpleUsb: boolean }
-): Promise<{
-  action: 'appended' | 'updated' | 'preserved';
-  hostFileUpdated: boolean;
-  reloaded: boolean;
-  detail: string;
-}> {
-  const existingText = fs.existsSync(HOST_SIMPLEUSB_CONF_PATH)
-    ? fs.readFileSync(HOST_SIMPLEUSB_CONF_PATH, 'utf-8')
-    : '; Managed by OverWatch Radio Console\n[general]\n';
+  fullCallsign: string,
+  dmrId: string
+): string[] {
+  let rxChannel = 'dahdi/pseudo';
+  if (node.channelDriver === 'USRP') {
+    const port = node.usrpPort || 50001;
+    rxChannel = `USRP/127.0.0.1:${port}:${port}`;
+  } else if (node.channelDriver === 'SimpleUSB') {
+    rxChannel = `SimpleUSB/${node.nodeNumber}`;
+  }
 
-  const { nextText, action } = upsertSimpleUsbStanzaInText(existingText, node, {
-    preserveExistingIfPresent: false,
-  });
+  const lines: string[] = [
+    `; --- ${node.label} (${node.nodeType.toUpperCase()} Node) ---`,
+    `[${node.nodeNumber}]`,
+    `rxchannel = ${rxChannel}`,
+    `duplex = ${node.duplexMode}`,
+    `idrecording = |iDE ${fullCallsign}`,
+    `idtalkover = |iDE ${fullCallsign}`,
+    `telemetry = ${node.telemetryMode}`,
+    `context = radio`,
+    `callerid = "${fullCallsign}" <${dmrId}>`,
+    `accountcode = RADIO`,
+    `hangtime = 100`,
+    `althangtime = 4000`,
+    `totime = 170000`,
+    `idtime = 540000`,
+    `politeid = 30000`,
+  ];
 
-  const writeRes = writeFileAtomicallyIfWritable(HOST_SIMPLEUSB_CONF_PATH, nextText);
-  const reloadRes = writeRes.ok
-    ? await reloadAsteriskSimpleUsbAndRpt()
-    : { reloaded: false, output: 'Host /etc/asterisk/simpleusb.conf not writable on this host.' };
+  if (node.startupMacro.trim().length > 0) {
+    lines.push(`startup_macro = ${node.startupMacro.trim()}`);
+  } else {
+    lines.push(`; startup_macro =`);
+  }
 
-  const verb =
-    action === 'appended'
-      ? `Provisioned new [${node.nodeNumber}] stanza`
-      : options.isNewlySimpleUsb
-      ? `Provisioned [${node.nodeNumber}] stanza`
-      : `Updated [${node.nodeNumber}] stanza`;
+  if (node.nodeType === 'public') {
+    lines.push(`statpost_program = /usr/bin/wget,-q,--timeout=15,--tries=1,--output-document=/dev/null`);
+    lines.push(`statpost_url = http://stats.allstarlink.org/uhandler`);
+  } else {
+    lines.push(`; Private node (1001-1999): AllStarLink registration & stats reporting disabled`);
+  }
+
+  return lines;
+}
+
+/**
+ * Surgically remove [<nodeNumber>] stanza and its [nodes] entry from /etc/asterisk/rpt.conf
+ * while preserving all stock ASL3 stanzas ([functions], [telemetry], [node-main], other nodes).
+ */
+export function removeRptNodeStanzaFromText(
+  existingText: string,
+  nodeNumber: string
+): { nextText: string; removed: boolean } {
+  if (!/^\d{4,7}$/.test(nodeNumber)) {
+    return { nextText: existingText, removed: false };
+  }
+
+  const lines = existingText.replace(/\r\n/g, '\n').split('\n');
+  const out: string[] = [];
+  let currentSection = '';
+  let skippingStanza = false;
+  let removed = false;
+  const nodeEntryRegex = new RegExp(`^${nodeNumber}\\s*=`);
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    const headerMatch = trimmed.match(/^\[([a-zA-Z0-9_-]{1,48})\]/);
+
+    if (headerMatch) {
+      currentSection = headerMatch[1].toLowerCase();
+      if (currentSection === nodeNumber.toLowerCase()) {
+        skippingStanza = true;
+        removed = true;
+        // Remove immediately preceding OverWatch banner comment if present
+        while (out.length > 0 && /^;\s*---\s*.*Node\)\s*---$/.test(out[out.length - 1].trim())) {
+          out.pop();
+        }
+        continue;
+      } else {
+        skippingStanza = false;
+      }
+    }
+
+    if (skippingStanza) continue;
+
+    if (currentSection === 'nodes' && nodeEntryRegex.test(trimmed)) {
+      removed = true;
+      continue;
+    }
+
+    out.push(raw);
+  }
 
   return {
-    action,
-    hostFileUpdated: writeRes.ok,
-    reloaded: reloadRes.reloaded,
-    detail: writeRes.ok
-      ? `${verb} in ${HOST_SIMPLEUSB_CONF_PATH}. ${reloadRes.output}`
-      : `${verb} in OverWatch ASL3 config (${HOST_SIMPLEUSB_CONF_PATH} skipped: ${writeRes.reason}).`,
+    nextText: removed ? normalizeConfigHygiene(out.join('\n')) : existingText,
+    removed,
   };
 }
 
-async function cleanupHostSimpleUsbStanza(nodeNumber: string): Promise<{
-  removed: boolean;
+/**
+ * Surgically insert or update [<nodeNumber>] stanza and its [nodes] mapping in /etc/asterisk/rpt.conf
+ * without clobbering existing ASL3 stanzas like [functions], [telemetry], or other nodes.
+ */
+export function upsertRptNodeStanzaInText(
+  existingText: string,
+  node: Asl3NodeEntry,
+  fullCallsign: string,
+  dmrId: string,
+  iaxPort: number
+): { nextText: string; action: 'appended' | 'updated' } {
+  const cleanExisting = existingText.replace(/\r\n/g, '\n');
+  const hadStanza = new RegExp(`^\\[${node.nodeNumber}\\]`, 'm').test(cleanExisting);
+
+  // Strip old stanza + old [nodes] mapping for this node first so replacement is clean
+  const stripped = removeRptNodeStanzaFromText(cleanExisting, node.nodeNumber).nextText;
+  const stanzaBlock = renderRptNodeStanzaLines(node, fullCallsign, dmrId).join('\n');
+  const nodeMapLine = `${node.nodeNumber} = radio@127.0.0.1:${iaxPort}/${node.nodeNumber},NONE`;
+
+  const lines = stripped.split('\n');
+  const nodesHeaderIdx = lines.findIndex((l) => /^\[nodes\](\s|$|;)/i.test(l.trim()));
+
+  if (nodesHeaderIdx >= 0) {
+    // Insert the [<nodeNumber>] stanza right before [nodes] and append the mapping inside [nodes]
+    const beforeNodes = lines.slice(0, nodesHeaderIdx).join('\n').trimEnd();
+    const fromNodes = lines.slice(nodesHeaderIdx);
+    // Find end of [nodes] section (next [...] header or EOF)
+    let insertMapIdx = fromNodes.length;
+    for (let i = 1; i < fromNodes.length; i++) {
+      if (/^\[[a-zA-Z0-9_-]{1,48}\]/.test(fromNodes[i].trim())) {
+        insertMapIdx = i;
+        break;
+      }
+    }
+    // Back up past trailing blank lines before next section header
+    while (insertMapIdx > 1 && fromNodes[insertMapIdx - 1].trim() === '') {
+      insertMapIdx--;
+    }
+    fromNodes.splice(insertMapIdx, 0, nodeMapLine);
+    const nextText = normalizeConfigHygiene(
+      `${beforeNodes ? `${beforeNodes}\n\n` : ''}${stanzaBlock}\n\n${fromNodes.join('\n')}`
+    );
+    return { nextText, action: hadStanza ? 'updated' : 'appended' };
+  }
+
+  const base = stripped.trim().length > 0 ? `${stripped.trimEnd()}\n\n` : '';
+  const nextText = normalizeConfigHygiene(`${base}${stanzaBlock}\n\n[nodes]\n${nodeMapLine}`);
+  return { nextText, action: hadStanza ? 'updated' : 'appended' };
+}
+
+/**
+ * Surgically upsert or remove `register => <nodeNumber>:<password>@register.allstarlink.org` in iax.conf.
+ */
+export function removeIaxRegisterFromText(
+  existingText: string,
+  nodeNumber: string
+): { nextText: string; removed: boolean } {
+  if (!/^\d{4,7}$/.test(nodeNumber)) {
+    return { nextText: existingText, removed: false };
+  }
+  const regLineRegex = new RegExp(`^register\\s*=>\\s*${nodeNumber}:`, 'i');
+  const lines = existingText.replace(/\r\n/g, '\n').split('\n');
+  const filtered = lines.filter((l) => !regLineRegex.test(l.trim()));
+  const removed = filtered.length !== lines.length;
+  return {
+    nextText: removed ? normalizeConfigHygiene(filtered.join('\n')) : existingText,
+    removed,
+  };
+}
+
+export function upsertIaxRegisterInText(
+  existingText: string,
+  nodeNumber: string,
+  registrationPassword: string
+): { nextText: string; updated: boolean } {
+  const cleaned = removeIaxRegisterFromText(existingText, nodeNumber).nextText;
+  const regLine = `register => ${nodeNumber}:${registrationPassword}@register.allstarlink.org`;
+  const lines = cleaned.replace(/\r\n/g, '\n').split('\n');
+  const genIdx = lines.findIndex((l) => /^\[general\](\s|$|;)/i.test(l.trim()));
+
+  if (genIdx >= 0) {
+    let insertIdx = lines.length;
+    for (let i = genIdx + 1; i < lines.length; i++) {
+      if (/^\[[a-zA-Z0-9_-]{1,48}\]/.test(lines[i].trim())) {
+        insertIdx = i;
+        break;
+      }
+    }
+    while (insertIdx > genIdx + 1 && lines[insertIdx - 1].trim() === '') {
+      insertIdx--;
+    }
+    lines.splice(insertIdx, 0, regLine);
+    return { nextText: normalizeConfigHygiene(lines.join('\n')), updated: true };
+  }
+
+  const base = cleaned.trim().length > 0 ? `${cleaned.trimEnd()}\n\n` : '';
+  return { nextText: normalizeConfigHygiene(`${base}[general]\n${regLine}`), updated: true };
+}
+
+interface HostAsteriskSyncSummary {
+  action: 'provisioned' | 'removed' | 'updated' | 'none';
   hostFileUpdated: boolean;
+  rptConfUpdated: boolean;
+  simpleUsbConfUpdated: boolean;
+  iaxConfUpdated: boolean;
   reloaded: boolean;
+  permissionWarning: string | null;
   detail: string;
-}> {
-  if (!fs.existsSync(HOST_SIMPLEUSB_CONF_PATH)) {
-    return {
-      removed: false,
-      hostFileUpdated: false,
-      reloaded: false,
-      detail: `Removed [${nodeNumber}] from OverWatch simpleusb.conf (${HOST_SIMPLEUSB_CONF_PATH} not present on this host).`,
-    };
+}
+
+async function syncHostAsteriskOnSave(params: {
+  node: Asl3NodeEntry;
+  wasSimpleUsb: boolean;
+  fullCallsign: string;
+  dmrId: string;
+  iaxPort: number;
+}): Promise<HostAsteriskSyncSummary> {
+  const { node, wasSimpleUsb, fullCallsign, dmrId, iaxPort } = params;
+  const isNowSimpleUsb = node.channelDriver === 'SimpleUSB';
+  const notes: string[] = [];
+  const permErrors: string[] = [];
+
+  let rptConfUpdated = false;
+  let simpleUsbConfUpdated = false;
+  let iaxConfUpdated = false;
+
+  // 1. Update /etc/asterisk/rpt.conf
+  if (fs.existsSync(path.dirname(HOST_RPT_CONF_PATH))) {
+    const existingRpt = fs.existsSync(HOST_RPT_CONF_PATH)
+      ? fs.readFileSync(HOST_RPT_CONF_PATH, 'utf-8')
+      : '; Managed by OverWatch Radio Console\n';
+    const rptRes = upsertRptNodeStanzaInText(existingRpt, node, fullCallsign, dmrId, iaxPort);
+    const rptWrite = writeFileAtomicallyIfWritable(HOST_RPT_CONF_PATH, rptRes.nextText);
+    if (rptWrite.ok) {
+      rptConfUpdated = true;
+      notes.push(`${rptRes.action === 'appended' ? 'Added' : 'Updated'} [${node.nodeNumber}] in ${HOST_RPT_CONF_PATH}`);
+    } else if (rptWrite.reason) {
+      permErrors.push(`${HOST_RPT_CONF_PATH}: ${rptWrite.reason}`);
+    }
   }
 
-  const existingText = fs.readFileSync(HOST_SIMPLEUSB_CONF_PATH, 'utf-8');
-  const { nextText, removed } = removeSimpleUsbStanzaFromText(existingText, nodeNumber);
-  if (!removed) {
-    return {
-      removed: false,
-      hostFileUpdated: false,
-      reloaded: false,
-      detail: `No [${nodeNumber}] stanza present in ${HOST_SIMPLEUSB_CONF_PATH}.`,
-    };
+  // 2. Update or clean up /etc/asterisk/simpleusb.conf
+  if (isNowSimpleUsb) {
+    const existingSusb = fs.existsSync(HOST_SIMPLEUSB_CONF_PATH)
+      ? fs.readFileSync(HOST_SIMPLEUSB_CONF_PATH, 'utf-8')
+      : '; Managed by OverWatch Radio Console\n[general]\n';
+    const susbRes = upsertSimpleUsbStanzaInText(existingSusb, node, {
+      preserveExistingIfPresent: false,
+    });
+    const susbWrite = writeFileAtomicallyIfWritable(HOST_SIMPLEUSB_CONF_PATH, susbRes.nextText);
+    if (susbWrite.ok) {
+      simpleUsbConfUpdated = true;
+      notes.push(
+        `${susbRes.action === 'appended' ? 'Provisioned' : 'Updated'} [${node.nodeNumber}] in ${HOST_SIMPLEUSB_CONF_PATH}`
+      );
+    } else if (susbWrite.reason && fs.existsSync(path.dirname(HOST_SIMPLEUSB_CONF_PATH))) {
+      permErrors.push(`${HOST_SIMPLEUSB_CONF_PATH}: ${susbWrite.reason}`);
+    }
+  } else if (wasSimpleUsb && fs.existsSync(HOST_SIMPLEUSB_CONF_PATH)) {
+    const existingSusb = fs.readFileSync(HOST_SIMPLEUSB_CONF_PATH, 'utf-8');
+    const cleanRes = removeSimpleUsbStanzaFromText(existingSusb, node.nodeNumber);
+    if (cleanRes.removed) {
+      const susbWrite = writeFileAtomicallyIfWritable(HOST_SIMPLEUSB_CONF_PATH, cleanRes.nextText);
+      if (susbWrite.ok) {
+        simpleUsbConfUpdated = true;
+        notes.push(`Removed [${node.nodeNumber}] from ${HOST_SIMPLEUSB_CONF_PATH}`);
+      } else if (susbWrite.reason) {
+        permErrors.push(`${HOST_SIMPLEUSB_CONF_PATH}: ${susbWrite.reason}`);
+      }
+    }
   }
 
-  const writeRes = writeFileAtomicallyIfWritable(HOST_SIMPLEUSB_CONF_PATH, nextText);
-  const reloadRes = writeRes.ok
+  // 3. Update /etc/asterisk/iax.conf registration for verified public nodes
+  if (node.nodeType === 'public' && node.registrationPassword && fs.existsSync(HOST_IAX_CONF_PATH)) {
+    const existingIax = fs.readFileSync(HOST_IAX_CONF_PATH, 'utf-8');
+    const iaxRes = upsertIaxRegisterInText(existingIax, node.nodeNumber, node.registrationPassword);
+    const iaxWrite = writeFileAtomicallyIfWritable(HOST_IAX_CONF_PATH, iaxRes.nextText);
+    if (iaxWrite.ok) {
+      iaxConfUpdated = true;
+      notes.push(`Updated register stanza in ${HOST_IAX_CONF_PATH}`);
+    } else if (iaxWrite.reason) {
+      permErrors.push(`${HOST_IAX_CONF_PATH}: ${iaxWrite.reason}`);
+    }
+  }
+
+  const anyHostWritten = rptConfUpdated || simpleUsbConfUpdated || iaxConfUpdated;
+  const reloadRes = anyHostWritten
     ? await reloadAsteriskSimpleUsbAndRpt()
-    : { reloaded: false, output: 'Host /etc/asterisk/simpleusb.conf not writable on this host.' };
+    : { reloaded: false, output: '' };
+
+  const permissionWarning =
+    permErrors.length > 0
+      ? `Could not write host Asterisk config (${permErrors.join('; ')}). Run "sudo bash /opt/overwatch/app/install.sh --update" once on your Debian 13 host to grant /etc/asterisk write permissions to overwatch-console.service.`
+      : null;
+
+  const detail = anyHostWritten
+    ? `${notes.join('. ')}. ${reloadRes.output}`.trim()
+    : permissionWarning ||
+      `Saved in OverWatch ASL3 instance config (/etc/asterisk not present on this host).`;
 
   return {
-    removed: true,
-    hostFileUpdated: writeRes.ok,
+    action: isNowSimpleUsb ? 'provisioned' : wasSimpleUsb ? 'removed' : 'updated',
+    hostFileUpdated: anyHostWritten,
+    rptConfUpdated,
+    simpleUsbConfUpdated,
+    iaxConfUpdated,
     reloaded: reloadRes.reloaded,
-    detail: writeRes.ok
-      ? `Permanently removed [${nodeNumber}] stanza from ${HOST_SIMPLEUSB_CONF_PATH} and trimmed blank lines. ${reloadRes.output}`
-      : `Removed [${nodeNumber}] from OverWatch simpleusb.conf (${HOST_SIMPLEUSB_CONF_PATH} skipped: ${writeRes.reason}).`,
+    permissionWarning,
+    detail,
+  };
+}
+
+async function syncHostAsteriskOnDelete(
+  deletedNode: Asl3NodeEntry
+): Promise<HostAsteriskSyncSummary> {
+  const nodeNumber = deletedNode.nodeNumber;
+  const notes: string[] = [];
+  const permErrors: string[] = [];
+
+  let rptConfUpdated = false;
+  let simpleUsbConfUpdated = false;
+  let iaxConfUpdated = false;
+
+  if (fs.existsSync(HOST_RPT_CONF_PATH)) {
+    const existingRpt = fs.readFileSync(HOST_RPT_CONF_PATH, 'utf-8');
+    const rptRes = removeRptNodeStanzaFromText(existingRpt, nodeNumber);
+    if (rptRes.removed) {
+      const w = writeFileAtomicallyIfWritable(HOST_RPT_CONF_PATH, rptRes.nextText);
+      if (w.ok) {
+        rptConfUpdated = true;
+        notes.push(`Removed [${nodeNumber}] from ${HOST_RPT_CONF_PATH}`);
+      } else if (w.reason) {
+        permErrors.push(`${HOST_RPT_CONF_PATH}: ${w.reason}`);
+      }
+    }
+  }
+
+  if (deletedNode.channelDriver === 'SimpleUSB' && fs.existsSync(HOST_SIMPLEUSB_CONF_PATH)) {
+    const existingSusb = fs.readFileSync(HOST_SIMPLEUSB_CONF_PATH, 'utf-8');
+    const cleanRes = removeSimpleUsbStanzaFromText(existingSusb, nodeNumber);
+    if (cleanRes.removed) {
+      const w = writeFileAtomicallyIfWritable(HOST_SIMPLEUSB_CONF_PATH, cleanRes.nextText);
+      if (w.ok) {
+        simpleUsbConfUpdated = true;
+        notes.push(`Removed [${nodeNumber}] from ${HOST_SIMPLEUSB_CONF_PATH}`);
+      } else if (w.reason) {
+        permErrors.push(`${HOST_SIMPLEUSB_CONF_PATH}: ${w.reason}`);
+      }
+    }
+  }
+
+  if (fs.existsSync(HOST_IAX_CONF_PATH)) {
+    const existingIax = fs.readFileSync(HOST_IAX_CONF_PATH, 'utf-8');
+    const iaxRes = removeIaxRegisterFromText(existingIax, nodeNumber);
+    if (iaxRes.removed) {
+      const w = writeFileAtomicallyIfWritable(HOST_IAX_CONF_PATH, iaxRes.nextText);
+      if (w.ok) {
+        iaxConfUpdated = true;
+        notes.push(`Removed register line from ${HOST_IAX_CONF_PATH}`);
+      } else if (w.reason) {
+        permErrors.push(`${HOST_IAX_CONF_PATH}: ${w.reason}`);
+      }
+    }
+  }
+
+  const anyHostWritten = rptConfUpdated || simpleUsbConfUpdated || iaxConfUpdated;
+  const reloadRes = anyHostWritten
+    ? await reloadAsteriskSimpleUsbAndRpt()
+    : { reloaded: false, output: '' };
+
+  const permissionWarning =
+    permErrors.length > 0
+      ? `Could not update host Asterisk config (${permErrors.join('; ')}). Run "sudo bash /opt/overwatch/app/install.sh --update" once on your Debian 13 host to grant /etc/asterisk write permissions.`
+      : null;
+
+  return {
+    action: deletedNode.channelDriver === 'SimpleUSB' ? 'removed' : 'updated',
+    hostFileUpdated: anyHostWritten,
+    rptConfUpdated,
+    simpleUsbConfUpdated,
+    iaxConfUpdated,
+    reloaded: reloadRes.reloaded,
+    permissionWarning,
+    detail: anyHostWritten
+      ? `${notes.join('. ')}. ${reloadRes.output}`.trim()
+      : permissionWarning ||
+        `Removed [${nodeNumber}] from OverWatch ASL3 config (/etc/asterisk not present on this host).`,
   };
 }
 
@@ -1940,41 +2255,23 @@ export const allstarlink3Plugin: PluginManifest = {
         }
         pluginCfg.activeNodeNumber = nodeNumber;
 
-        const { instance, configs } = syncPluginRuntime(ctx, pluginCfg);
+        const { iaxLease, instance, configs } = syncPluginRuntime(ctx, pluginCfg);
+        const station = ctx.getStation();
+        const fullCallsign = `${station.callsign}${station.repeaterSuffix}`;
 
-        let simpleUsbSync: {
-          action: 'provisioned' | 'removed' | 'none';
-          hostFileUpdated: boolean;
-          reloaded: boolean;
-          detail: string;
-        } = {
-          action: 'none',
-          hostFileUpdated: false,
-          reloaded: false,
-          detail: '',
-        };
+        const simpleUsbSync = await syncHostAsteriskOnSave({
+          node: nextEntry,
+          wasSimpleUsb,
+          fullCallsign,
+          dmrId: station.dmrId,
+          iaxPort: iaxLease.port,
+        });
 
-        if (isNowSimpleUsb) {
-          const prov = await provisionHostSimpleUsbStanza(nextEntry, {
-            isNewlySimpleUsb: !wasSimpleUsb,
-          });
-          simpleUsbSync = {
-            action: 'provisioned',
-            hostFileUpdated: prov.hostFileUpdated,
-            reloaded: prov.reloaded,
-            detail: prov.detail,
-          };
-          ctx.appendJournal(instance.unitName, 'INFO', prov.detail);
-        } else if (wasSimpleUsb && !isNowSimpleUsb) {
-          const clean = await cleanupHostSimpleUsbStanza(nodeNumber);
-          simpleUsbSync = {
-            action: 'removed',
-            hostFileUpdated: clean.hostFileUpdated,
-            reloaded: clean.reloaded,
-            detail: clean.detail,
-          };
-          ctx.appendJournal(instance.unitName, 'WARN', clean.detail);
-        }
+        ctx.appendJournal(
+          instance.unitName,
+          simpleUsbSync.permissionWarning ? 'WARN' : 'INFO',
+          simpleUsbSync.detail
+        );
 
         ctx.appendJournal(
           instance.unitName,
@@ -2031,28 +2328,12 @@ export const allstarlink3Plugin: PluginManifest = {
 
       const { instance, configs } = syncPluginRuntime(ctx, pluginCfg);
 
-      let simpleUsbSync: {
-        action: 'removed' | 'none';
-        hostFileUpdated: boolean;
-        reloaded: boolean;
-        detail: string;
-      } = {
-        action: 'none',
-        hostFileUpdated: false,
-        reloaded: false,
-        detail: '',
-      };
-
-      if (deletedNode.channelDriver === 'SimpleUSB') {
-        const clean = await cleanupHostSimpleUsbStanza(target);
-        simpleUsbSync = {
-          action: 'removed',
-          hostFileUpdated: clean.hostFileUpdated,
-          reloaded: clean.reloaded,
-          detail: clean.detail,
-        };
-        ctx.appendJournal(instance.unitName, 'WARN', clean.detail);
-      }
+      const simpleUsbSync = await syncHostAsteriskOnDelete(deletedNode);
+      ctx.appendJournal(
+        instance.unitName,
+        simpleUsbSync.permissionWarning ? 'WARN' : 'INFO',
+        simpleUsbSync.detail
+      );
 
       ctx.appendJournal(instance.unitName, 'INFO', `Removed ASL3 node ${target} from configuration.`);
       res.json({ ok: true, pluginConfig: toPublicPluginConfig(pluginCfg), configs, simpleUsbSync });

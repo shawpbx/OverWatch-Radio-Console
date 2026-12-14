@@ -416,6 +416,33 @@ EOF
   log_ok "Scoped sudoers rules installed and validated."
 }
 
+configure_asterisk_permissions() {
+  # Grant the least-privilege overwatch user group-write access to /etc/asterisk config files
+  # so ASL3 Node Configuration & SimpleUSB Tune can surgically update rpt.conf, simpleusb.conf, and iax.conf.
+  if [[ -d /etc/asterisk ]]; then
+    if getent group asterisk >/dev/null 2>&1; then
+      usermod -aG asterisk "${SERVICE_USER}" || true
+      chgrp asterisk /etc/asterisk || true
+      chmod g+rwx /etc/asterisk || true
+      for conf in /etc/asterisk/rpt.conf /etc/asterisk/simpleusb.conf /etc/asterisk/iax.conf; do
+        if [[ -f "${conf}" ]]; then
+          chgrp asterisk "${conf}" || true
+          chmod g+rw "${conf}" || true
+        fi
+      done
+      log_ok "Configured asterisk group write access for /etc/asterisk/{rpt,simpleusb,iax}.conf."
+    fi
+  fi
+
+  # Ensure existing systemd unit ReadWritePaths includes -/etc/asterisk (for upgrades from older installs)
+  local unit_file="/etc/systemd/system/${SERVICE_NAME}.service"
+  if [[ -f "${unit_file}" ]] && ! grep -q -- '-/etc/asterisk' "${unit_file}"; then
+    log_info "Updating ${unit_file} ReadWritePaths to allow /etc/asterisk config provisioning..."
+    sed -i -E 's|^ReadWritePaths=(.*)$|ReadWritePaths=\1 -/etc/asterisk|' "${unit_file}"
+    systemctl daemon-reload
+  fi
+}
+
 install_systemd_service() {
   log_info "Writing hardened systemd unit /etc/systemd/system/${SERVICE_NAME}.service..."
   local no_new_privs="true"
@@ -447,7 +474,7 @@ NoNewPrivileges=${no_new_privs}
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=${INSTALL_DIR} ${INSTANCE_ROOT}
+ReadWritePaths=${INSTALL_DIR} ${INSTANCE_ROOT} -/etc/asterisk
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
@@ -601,6 +628,7 @@ main() {
     log_info "Updating OverWatch Radio Console from ${REPO_URL} (branch: ${GIT_BRANCH})..."
     create_service_user
     deploy_application_files
+    configure_asterisk_permissions
     log_info "Restarting ${SERVICE_NAME}.service..."
     systemctl restart "${SERVICE_NAME}.service"
     log_ok "OverWatch Radio Console updated and restarted successfully."
@@ -619,6 +647,7 @@ main() {
   deploy_application_files
   configure_sudoers
   install_systemd_service
+  configure_asterisk_permissions
 
   if [[ "${WITH_CADDY}" -eq 1 ]]; then
     install_caddy

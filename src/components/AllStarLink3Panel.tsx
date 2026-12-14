@@ -527,9 +527,13 @@ export const AllStarLink3Panel: React.FC<{
         node: Asl3NodeEntry;
         validation: NodeValidationResult;
         simpleUsbSync?: {
-          action: 'provisioned' | 'removed' | 'none';
+          action: 'provisioned' | 'removed' | 'updated' | 'none';
           hostFileUpdated: boolean;
+          rptConfUpdated?: boolean;
+          simpleUsbConfUpdated?: boolean;
+          iaxConfUpdated?: boolean;
           reloaded: boolean;
+          permissionWarning?: string | null;
           detail: string;
         };
       }>('/api/plugins/allstarlink3/nodes', {
@@ -555,10 +559,15 @@ export const AllStarLink3Panel: React.FC<{
       setValidation(res.validation);
       await loadStatus(res.node.nodeNumber);
       await onRefreshCore();
-      const syncSuffix = res.simpleUsbSync?.detail ? ` ${res.simpleUsbSync.detail}` : '';
-      setNotice(
-        `Saved ${res.node.nodeType} node ${res.node.nodeNumber} (${res.node.channelDriver}).${syncSuffix}`
-      );
+      if (res.simpleUsbSync?.permissionWarning) {
+        setError(res.simpleUsbSync.permissionWarning);
+        setNotice(`Saved ${res.node.nodeType} node ${res.node.nodeNumber} in OverWatch state.`);
+      } else {
+        const syncSuffix = res.simpleUsbSync?.detail ? ` ${res.simpleUsbSync.detail}` : '';
+        setNotice(
+          `Saved ${res.node.nodeType} node ${res.node.nodeNumber} (${res.node.channelDriver}).${syncSuffix}`
+        );
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save ASL3 node.');
     } finally {
@@ -634,9 +643,10 @@ export const AllStarLink3Panel: React.FC<{
       const res = await apiRequest<{
         ok: boolean;
         simpleUsbSync?: {
-          action: 'removed' | 'none';
+          action: 'removed' | 'updated' | 'none';
           hostFileUpdated: boolean;
           reloaded: boolean;
+          permissionWarning?: string | null;
           detail: string;
         };
       }>(`/api/plugins/allstarlink3/nodes/${encodeURIComponent(nodeNumber)}`, {
@@ -644,8 +654,13 @@ export const AllStarLink3Panel: React.FC<{
       });
       await loadStatus();
       await onRefreshCore();
-      const syncSuffix = res.simpleUsbSync?.detail ? ` ${res.simpleUsbSync.detail}` : '';
-      setNotice(`Removed ASL3 node ${nodeNumber}.${syncSuffix}`);
+      if (res.simpleUsbSync?.permissionWarning) {
+        setError(res.simpleUsbSync.permissionWarning);
+        setNotice(`Removed ASL3 node ${nodeNumber} from OverWatch state.`);
+      } else {
+        const syncSuffix = res.simpleUsbSync?.detail ? ` ${res.simpleUsbSync.detail}` : '';
+        setNotice(`Removed ASL3 node ${nodeNumber}.${syncSuffix}`);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to delete node.');
     } finally {
