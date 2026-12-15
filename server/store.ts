@@ -143,6 +143,18 @@ export function createDefaultState(): OverWatchPersistedState {
           linkedNodes: [],
         },
       },
+      'asl-connections': {
+        id: 'asl-connections',
+        installed: true,
+        enabled: true,
+        installedAt: new Date().toISOString(),
+        enabledAt: new Date().toISOString(),
+        config: {
+          favorites: [],
+          savedCommands: [],
+          scheduledConnections: [],
+        },
+      },
       'simpleusb-tune': {
         id: 'simpleusb-tune',
         installed: false,

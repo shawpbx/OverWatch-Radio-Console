@@ -32,6 +32,7 @@ import { pluginRegistry } from './server/pluginRegistry.ts';
 import { diagProbePlugin } from './server/plugins/diag-probe.ts';
 import { netBeaconPlugin } from './server/plugins/net-beacon.ts';
 import { allstarlink3Plugin } from './server/plugins/allstarlink3.ts';
+import { aslConnectionsPlugin } from './server/plugins/asl-connections.ts';
 import { sa818Plugin } from './server/plugins/sa818.ts';
 import { simpleUsbTunePlugin, simpleUsbTuneRuntime } from './server/plugins/simpleusb-tune.ts';
 import { exportSnapshot, importSnapshot } from './server/backup.ts';
@@ -57,6 +58,7 @@ function getCurrentHealth() {
 async function startServer() {
   // 1. Register Core + Installed Plugins & boot enabled ones
   pluginRegistry.registerManifest(allstarlink3Plugin);
+  pluginRegistry.registerManifest(aslConnectionsPlugin);
   pluginRegistry.registerManifest(simpleUsbTunePlugin);
   pluginRegistry.registerManifest(sa818Plugin);
   pluginRegistry.registerManifest(diagProbePlugin);

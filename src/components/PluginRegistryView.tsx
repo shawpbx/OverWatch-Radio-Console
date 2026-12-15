@@ -119,13 +119,16 @@ export const PluginRegistryView: React.FC<PluginRegistryViewProps> = ({
                 Plugin #1: <span className="text-emerald-600 dark:text-emerald-400 font-semibold">allstarlink3</span> · Registered (Debian 13 Trixie · asl3 + asl3-update-nodelist)
               </div>
               <div>
-                Plugin #2: <span className="text-emerald-600 dark:text-emerald-400 font-semibold">sa818</span> · Registered (Optional SA818 Radio Configurator · Nested under ASL3)
+                Plugin #2: <span className="text-emerald-600 dark:text-emerald-400 font-semibold">asl-connections</span> · Registered (ASL Connections, Loop Detection, Schedules &amp; CLI · Nested under ASL3)
               </div>
               <div>
                 Plugin #3: <span className="text-emerald-600 dark:text-emerald-400 font-semibold">simpleusb-tune</span> · Registered (Graphical SimpleUSB Tune &amp; Live RX Meter · Nested under ASL3)
               </div>
               <div>
-                Plugin #4: <span className="text-slate-900 dark:text-[#E6EDF3]">dvswitch</span> · Next Slot · Pools md380-emu + dvswitch-usrp · AudioTarget DVSwitch
+                Plugin #4: <span className="text-emerald-600 dark:text-emerald-400 font-semibold">sa818</span> · Registered (Optional SA818 Radio Configurator · Nested under ASL3)
+              </div>
+              <div>
+                Next Slot: <span className="text-slate-900 dark:text-[#E6EDF3]">dvswitch</span> · Pools md380-emu + dvswitch-usrp · AudioTarget DVSwitch
               </div>
             </div>
           </div>

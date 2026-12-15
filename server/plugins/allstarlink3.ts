@@ -105,6 +105,10 @@ export interface Asl3NodeEntry {
   hasRegistrationPassword?: boolean;
   registrationVerified?: boolean;
   registrationSummary?: string;
+  lnkActEnable?: boolean;
+  lnkActTime?: number;
+  lnkActMacro?: string;
+  lnkActTimerWarn?: string;
 }
 
 export interface Asl3PluginConfig {
@@ -1588,6 +1592,21 @@ export function renderRptNodeStanzaLines(
     lines.push(`statpost_url = http://stats.allstarlink.org/uhandler`);
   } else {
     lines.push(`; Private node (1001-1999): AllStarLink registration & stats reporting disabled`);
+  }
+
+  if (
+    node.lnkActEnable !== undefined ||
+    node.lnkActTime !== undefined ||
+    (node.lnkActMacro && node.lnkActMacro.trim().length > 0) ||
+    (node.lnkActTimerWarn && node.lnkActTimerWarn.trim().length > 0)
+  ) {
+    const safeTime = Math.max(60, Math.min(86400, Math.round(node.lnkActTime || 1800)));
+    const safeMacro = (node.lnkActMacro || '').replace(/[\r\n;[\]]/g, '').trim();
+    const safeWarn = (node.lnkActTimerWarn || '').replace(/[\r\n;[\]]/g, '').trim();
+    lines.push(`lnkactenable = ${node.lnkActEnable ? 1 : 0}`);
+    lines.push(`lnkacttime = ${safeTime}`);
+    lines.push(safeMacro ? `lnkactmacro = ${safeMacro}` : `; lnkactmacro = *52`);
+    lines.push(safeWarn ? `lnkacttimerwarn = ${safeWarn}` : `; lnkacttimerwarn = 30seconds`);
   }
 
   return lines;

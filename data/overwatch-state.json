@@ -178,6 +178,38 @@
           }
         ]
       }
+    },
+    "asl-connections": {
+      "id": "asl-connections",
+      "installed": true,
+      "enabled": true,
+      "installedAt": "2026-12-15T14:40:10.595Z",
+      "enabledAt": "2026-12-15T14:40:10.595Z",
+      "config": {
+        "favorites": [],
+        "savedCommands": [],
+        "scheduledConnections": []
+      }
+    },
+    "simpleusb-tune": {
+      "id": "simpleusb-tune",
+      "installed": false,
+      "enabled": false,
+      "installedAt": null,
+      "enabledAt": null,
+      "config": {
+        "txTimeoutSec": 120
+      }
+    },
+    "sa818": {
+      "id": "sa818",
+      "installed": false,
+      "enabled": false,
+      "installedAt": null,
+      "enabledAt": null,
+      "config": {
+        "radios": []
+      }
     }
   },
   "instances": {
@@ -202,8 +234,8 @@
       "instanceDir": "/opt/overwatch/instances/asl3-core",
       "enabledAtBoot": false,
       "state": "active",
-      "pid": 2567,
-      "startedAt": "2026-12-14T16:08:09.336Z",
+      "pid": 760,
+      "startedAt": "2026-12-15T14:41:08.876Z",
       "lastError": null,
       "description": "AllStarLink 3 Asterisk/app_rpt (Nodes: 599990 · IAX2 UDP 4569)"
     }
@@ -251,11 +283,11 @@
       "actionType": "asl-macro",
       "targetAudioId": null,
       "payload": "asl3-update-nodelist",
-      "lastRunAt": "2026-12-14T16:03:21.354Z",
-      "nextRunAt": "2026-12-14T16:38:09.336Z",
+      "lastRunAt": "2026-12-15T14:30:30.312Z",
+      "nextRunAt": "2026-12-15T15:11:08.877Z",
       "lastStatus": "ok",
       "lastOutput": "Executed asl-macro (asl3-update-nodelist).",
-      "runCount": 5
+      "runCount": 6
     }
   },
   "lastHeard": [

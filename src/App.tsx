@@ -26,6 +26,7 @@ import { SchedulerAudioView } from './components/SchedulerAudioView';
 import { BackupRestoreView } from './components/BackupRestoreView';
 import { DiagProbePanel, NetBeaconPanel } from './components/PluginPanels';
 import { AllStarLink3Panel } from './components/AllStarLink3Panel';
+import { AslConnectionsPanel } from './components/AslConnectionsPanel';
 import { Sa818Panel } from './components/Sa818Panel';
 import { SimpleUsbTunePanel } from './components/SimpleUsbTunePanel';
 import { AboutCreditsView } from './components/AboutCreditsView';
@@ -335,6 +336,10 @@ export default function App() {
   }
 
   const asl3Plugin = core.plugins.find((p) => p.id === 'allstarlink3');
+  const aslConnectionsPlugin = core.plugins.find((p) => p.id === 'asl-connections');
+  const aslConnectionsEnabled = Boolean(
+    aslConnectionsPlugin?.installed && aslConnectionsPlugin?.enabled
+  );
   const sa818Plugin = core.plugins.find((p) => p.id === 'sa818');
   const sa818Enabled = Boolean(sa818Plugin?.installed && sa818Plugin?.enabled);
   const simpleUsbTunePlugin = core.plugins.find((p) => p.id === 'simpleusb-tune');
@@ -350,6 +355,7 @@ export default function App() {
       p.enabled &&
       p.uiComponent &&
       p.id !== 'allstarlink3' &&
+      p.id !== 'asl-connections' &&
       p.id !== 'sa818' &&
       p.id !== 'simpleusb-tune'
   );
@@ -452,8 +458,24 @@ export default function App() {
                   <span className="font-mono text-[10px] text-slate-400 shrink-0">Off</span>
                 )}
               </button>
-              {(sa818Enabled || simpleUsbTuneEnabled) && (
+              {(aslConnectionsEnabled || sa818Enabled || simpleUsbTuneEnabled) && (
                 <ul className="mt-0.5 space-y-0.5">
+                  {aslConnectionsEnabled && (
+                    <li>
+                      <button
+                        type="button"
+                        onClick={() => selectNav('plugin:asl-connections')}
+                        className={`w-full flex items-center gap-2 pl-7 pr-2.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                          activeNav === 'plugin:asl-connections'
+                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400 font-semibold'
+                            : 'text-slate-600 dark:text-[#9AA7B8] hover:text-slate-900 dark:hover:text-[#E6EDF3] hover:bg-slate-100 dark:hover:bg-[#161E2B]'
+                        }`}
+                      >
+                        <CornerDownRight className="w-3.5 h-3.5 shrink-0 text-slate-400 dark:text-[#667489]" />
+                        <span className="truncate">ASL Connections</span>
+                      </button>
+                    </li>
+                  )}
                   {simpleUsbTuneEnabled && (
                     <li>
                       <button
@@ -677,8 +699,34 @@ export default function App() {
       return (
         <AllStarLink3Panel
           onRefreshCore={loadBootstrap}
+          aslConnectionsEnabled={aslConnectionsEnabled}
           sa818Enabled={sa818Enabled}
           simpleUsbTuneEnabled={simpleUsbTuneEnabled}
+        />
+      );
+    }
+
+    if (activeNav === 'plugin:asl-connections') {
+      if (!aslConnectionsEnabled) {
+        return (
+          <div className="p-6 border border-slate-200 dark:border-[#1E2736] rounded-lg text-sm text-slate-500 space-y-2">
+            <div>
+              Plugin <span className="font-mono">asl-connections</span> (ASL Connections) is not installed or enabled.
+            </div>
+            <button
+              type="button"
+              onClick={() => selectNav('plugins')}
+              className="px-3.5 py-2 text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-md cursor-pointer"
+            >
+              Open Plugin Registry
+            </button>
+          </div>
+        );
+      }
+      return (
+        <AslConnectionsPanel
+          onNavigateAsl={() => selectNav('plugin:allstarlink3')}
+          onRefreshCore={loadBootstrap}
         />
       );
     }
