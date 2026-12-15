@@ -549,13 +549,94 @@ PYEOF
       done
       shopt -u nullglob
 
+      # Ensure /etc/asterisk/asterisk.conf allows 'asterisk' group members (including overwatch)
+      # to connect to /var/run/asterisk/asterisk.ctl for asterisk -rx and simpleusb-tune-menu
+      if [[ -f /etc/asterisk/asterisk.conf ]] && command -v python3 >/dev/null 2>&1; then
+        python3 - <<'PYEOF'
+import pathlib, re
+
+path = pathlib.Path('/etc/asterisk/asterisk.conf')
+text = path.read_text(encoding='utf-8').replace('\r\n', '\n')
+lines = text.split('\n')
+changed = False
+
+# Uncomment/set astctlpermissions = 0660 and astctlgroup = asterisk inside [files]
+in_files = False
+has_files = False
+found_perm = False
+found_grp = False
+out = []
+
+for raw in lines:
+    stripped = raw.strip()
+    sec = re.match(r'^\[([A-Za-z0-9_-]{1,48})\]', stripped)
+    if sec:
+        in_files = sec.group(1).lower() == 'files'
+        if in_files:
+            has_files = True
+        out.append(raw)
+        continue
+    if in_files:
+        if re.match(r'^\s*;?\s*astctlpermissions\s*=', raw, re.IGNORECASE):
+            if not found_perm:
+                found_perm = True
+                if raw.strip() != 'astctlpermissions = 0660':
+                    out.append('astctlpermissions = 0660')
+                    changed = True
+                else:
+                    out.append(raw)
+            continue
+        if re.match(r'^\s*;?\s*astctlgroup\s*=', raw, re.IGNORECASE):
+            if not found_grp:
+                found_grp = True
+                if raw.strip() != 'astctlgroup = asterisk':
+                    out.append('astctlgroup = asterisk')
+                    changed = True
+                else:
+                    out.append(raw)
+            continue
+    out.append(raw)
+
+missing = []
+if not found_perm:
+    missing.append('astctlpermissions = 0660')
+if not found_grp:
+    missing.append('astctlgroup = asterisk')
+
+if missing:
+    changed = True
+    if has_files:
+        fidx = next(i for i, l in enumerate(out) if re.match(r'^\[files\](\s|$|;)', l.strip(), re.IGNORECASE))
+        ins = len(out)
+        for i in range(fidx + 1, len(out)):
+            if re.match(r'^\[[A-Za-z0-9_-]{1,48}\]', out[i].strip()):
+                ins = i
+                break
+        while ins > fidx + 1 and out[ins - 1].strip() == '':
+            ins -= 1
+        out[ins:ins] = missing
+    else:
+        out.extend(['', '[files]', *missing])
+
+if changed:
+    path.write_text('\n'.join(out).rstrip() + '\n', encoding='utf-8')
+PYEOF
+        if [[ -S /run/asterisk/asterisk.ctl ]]; then
+          chgrp asterisk /run/asterisk /run/asterisk/asterisk.ctl 2>/dev/null || true
+          chmod g+rx /run/asterisk 2>/dev/null || true
+          chmod g+rw /run/asterisk/asterisk.ctl 2>/dev/null || true
+        fi
+        log_ok "Configured asterisk.ctl group permissions (0660 asterisk) for live CLI and SimpleUSB Tune."
+      fi
+
       log_ok "Configured asterisk:asterisk ownership and group write access for /etc/asterisk and /etc/asterisk/rpt.d."
     else
       log_warn "Group 'asterisk' not found; skipping /etc/asterisk group ownership update."
     fi
   fi
 
-  # Ensure existing systemd unit ReadWritePaths includes -/etc/asterisk (for upgrades from older installs)
+  # Ensure existing systemd unit ReadWritePaths includes -/etc/asterisk and -/run/asterisk,
+  # and SupplementaryGroups=asterisk is attached (for upgrades from older installs)
   local unit_file="/etc/systemd/system/${SERVICE_NAME}.service"
   local unit_changed=0
   if [[ -f "${unit_file}" ]] && ! grep -q -- '-/etc/asterisk' "${unit_file}"; then
@@ -566,6 +647,17 @@ PYEOF
       sed -i -E "/^ProtectSystem=/a ReadWritePaths=${INSTALL_DIR} ${INSTANCE_ROOT} -/etc/asterisk" "${unit_file}"
     fi
     unit_changed=1
+  fi
+  if [[ -f "${unit_file}" ]] && ! grep -q -- '-/run/asterisk' "${unit_file}"; then
+    if grep -q '^ReadWritePaths=' "${unit_file}"; then
+      sed -i -E 's|^ReadWritePaths=(.*)$|ReadWritePaths=\1 -/run/asterisk|' "${unit_file}"
+      unit_changed=1
+    fi
+  fi
+  if [[ -f "${unit_file}" ]] && getent group asterisk >/dev/null 2>&1 && ! grep -q '^SupplementaryGroups=.*asterisk' "${unit_file}"; then
+    sed -i -E "/^Group=/a SupplementaryGroups=asterisk" "${unit_file}"
+    unit_changed=1
+    log_info "Added SupplementaryGroups=asterisk to ${unit_file} for Asterisk CLI socket access."
   fi
 
   # Grant least-privilege overwatch user scoped permission to restart asterisk.service
@@ -628,6 +720,11 @@ install_systemd_service() {
     no_new_privs="false"
   fi
 
+  local supp_groups_line=""
+  if getent group asterisk >/dev/null 2>&1; then
+    supp_groups_line="SupplementaryGroups=asterisk"
+  fi
+
   cat >"/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
 [Unit]
 Description=OverWatch Radio Console (Core WebUI & Port Broker)
@@ -639,6 +736,7 @@ Wants=network-online.target
 Type=simple
 User=${SERVICE_USER}
 Group=${SERVICE_USER}
+${supp_groups_line}
 WorkingDirectory=${INSTALL_DIR}/app
 EnvironmentFile=${INSTALL_DIR}/.env
 Environment=NODE_ENV=production
@@ -651,7 +749,7 @@ NoNewPrivileges=${no_new_privs}
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=${INSTALL_DIR} ${INSTANCE_ROOT} -/etc/asterisk
+ReadWritePaths=${INSTALL_DIR} ${INSTANCE_ROOT} -/etc/asterisk -/run/asterisk
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true

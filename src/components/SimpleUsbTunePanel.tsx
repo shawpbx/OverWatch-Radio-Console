@@ -58,6 +58,7 @@ interface SimpleUsbTelemetryFrame {
   rxPeakPercent: number;
   rxEstimatedKhz: number;
   rxRawDisplay: string;
+  hardwareError?: string | null;
   txToneActive: boolean;
   txToneRemainingSec: number | null;
   txToneMaxSec: number;
@@ -74,6 +75,8 @@ interface SimpleUsbTunePresetDef extends SimpleUsbTuneParams {
 interface SimpleUsbTuneStatusPayload {
   pluginId: string;
   asteriskLive: boolean;
+  moduleLoaded?: boolean;
+  hardwareError?: string | null;
   devices: SimpleUsbDeviceInfo[];
   activeDevice: string;
   activeDeviceInfo: SimpleUsbDeviceInfo;
@@ -132,7 +135,7 @@ export const SimpleUsbTunePanel: React.FC<SimpleUsbTunePanelProps> = ({
   const [meterRunning, setMeterRunning] = useState<boolean>(true);
   const [streamTransport, setStreamTransport] = useState<'paused' | 'connecting' | 'websocket' | 'polling'>('connecting');
   const [selectedPreset, setSelectedPreset] = useState<PresetKey>('shari');
-  const [txTimeoutSec, setTxTimeoutSec] = useState<number>(120);
+  const [txTimeoutSec, setTxTimeoutSec] = useState<number>(60);
   const [confirmModal, setConfirmModal] = useState<ConfirmModalState>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -153,7 +156,7 @@ export const SimpleUsbTunePanel: React.FC<SimpleUsbTunePanelProps> = ({
       setLiveParams(payload.live);
       setSavedParams(payload.saved);
       setTelemetry(payload.telemetry);
-      setTxTimeoutSec(payload.telemetry.txToneMaxSec || 120);
+      setTxTimeoutSec(payload.telemetry.txToneMaxSec || 60);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load SimpleUSB Tune status.');
     }
@@ -167,6 +170,7 @@ export const SimpleUsbTunePanel: React.FC<SimpleUsbTunePanelProps> = ({
   useEffect(() => {
     if (!meterRunning) {
       setStreamTransport('paused');
+      void apiRequest('/api/plugins/simpleusb-tune/meter/stop', { method: 'POST' }).catch(() => undefined);
       return;
     }
 
@@ -280,13 +284,14 @@ export const SimpleUsbTunePanel: React.FC<SimpleUsbTunePanelProps> = ({
     };
   }, [meterRunning]);
 
-  // Separate unmount-only TX safety interlock (does not fire when simply pausing/starting the RX meter)
+  // Separate unmount-only TX safety interlock & PTY meter cleanup (does not fire when simply pausing/starting the RX meter)
   useEffect(() => {
     return () => {
       for (const timer of Object.values(sliderTimersRef.current)) {
         clearTimeout(timer);
       }
       sliderTimersRef.current = {};
+      void apiRequest('/api/plugins/simpleusb-tune/meter/stop', { method: 'POST' }).catch(() => undefined);
       if (txActiveRef.current) {
         sendKeepaliveUnkey('Navigated away from SimpleUSB Tune panel');
       }
@@ -684,6 +689,22 @@ export const SimpleUsbTunePanel: React.FC<SimpleUsbTunePanelProps> = ({
         </div>
       )}
 
+      {(telemetry.hardwareError || status.hardwareError) && (
+        <div className="p-3 rounded-md border border-amber-500/40 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300 flex items-start justify-between gap-3">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+            <span>{telemetry.hardwareError || status.hardwareError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadStatus()}
+            className="px-2.5 py-1 text-[11px] font-medium border border-amber-500/40 hover:bg-amber-500/20 rounded whitespace-nowrap cursor-pointer"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
       {error && (
         <div className="p-3 rounded-md border border-rose-500/30 bg-rose-500/10 text-xs text-rose-600 dark:text-rose-400">
           {error}
@@ -846,7 +867,7 @@ export const SimpleUsbTunePanel: React.FC<SimpleUsbTunePanelProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <Waves className="w-4 h-4 text-amber-500 shrink-0" />
             <h2 className="text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
-              Live RX Audio Deviation Meter (<span className="font-mono">susb tune rxdisplay</span>)
+              Live RX Audio Deviation Meter (<span className="font-mono">simpleusb-tune-menu / susb tune rxd</span>)
             </h2>
             <span
               className={`text-[11px] font-mono ${
@@ -960,7 +981,7 @@ export const SimpleUsbTunePanel: React.FC<SimpleUsbTunePanelProps> = ({
           <span className="overflow-x-auto">
             {meterRunning
               ? telemetry.rxRawDisplay || 'Live stream active — key up a local FM radio on the node RX frequency and speak (or send a 1 kHz / 3 kHz tone).'
-              : 'Live meter paused. Click "Start Live Meter" to resume streaming susb tune rxdisplay.'}
+              : 'Live meter paused. Click "Start Live Meter" to resume streaming simpleusb-tune-menu Option 2.'}
           </span>
         </div>
       </section>
@@ -1042,11 +1063,11 @@ export const SimpleUsbTunePanel: React.FC<SimpleUsbTunePanelProps> = ({
                 <div className="flex items-center gap-2">
                   <Radio className="w-4 h-4 text-amber-500" />
                   <h2 className="text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
-                    Transmit Calibration Test Tone (<span className="font-mono">susb tune txtone</span>)
+                    Transmit Calibration Test Tone (<span className="font-mono">rpt cop 4 / susb menu-support t</span>)
                   </h2>
                 </div>
                 <p className="text-xs text-slate-500 dark:text-[#8B98A9] mt-1">
-                  Keys the transmitter with a steady calibration tone to set <span className="font-mono">txmixaset</span> / <span className="font-mono">txmixbset</span> on a service monitor or receiver.
+                  Keys the transmitter with a steady 1 kHz calibration tone to set <span className="font-mono">txmixaset</span> / <span className="font-mono">txmixbset</span> on a service monitor or receiver.
                 </p>
               </div>
 
@@ -1081,10 +1102,11 @@ export const SimpleUsbTunePanel: React.FC<SimpleUsbTunePanelProps> = ({
                   onChange={(e) => setTxTimeoutSec(Number(e.target.value))}
                   className="h-8 px-2 font-mono text-xs bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md text-slate-900 dark:text-[#E6EDF3]"
                 >
+                  <option value={15}>15 seconds</option>
+                  <option value={30}>30 seconds</option>
                   <option value={60}>60 seconds</option>
                   <option value={90}>90 seconds</option>
                   <option value={120}>120 seconds</option>
-                  <option value={150}>150 seconds</option>
                   <option value={180}>180 seconds</option>
                 </select>
               </div>
