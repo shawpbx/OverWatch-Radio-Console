@@ -1,11 +1,11 @@
 import React, { useState } from 'react';
 import { ArrowLeft, Lock, Radio, ShieldCheck } from 'lucide-react';
 import { apiRequest, setCsrfToken } from '../api';
-import type { SessionInfo } from '../types';
+import type { SessionInfo, UserRole } from '../types';
 
 interface AuthGateProps {
   session: SessionInfo;
-  onAuthenticated: (next: { username: string; csrfToken: string }) => void;
+  onAuthenticated: (next: { username: string; role: UserRole; csrfToken: string }) => void;
   onBackToPublic?: () => void;
 }
 
@@ -29,12 +29,21 @@ export const AuthGate: React.FC<AuthGateProps> = ({ session, onAuthenticated, on
     setSubmitting(true);
     try {
       const endpoint = isSetup ? '/api/auth/setup' : '/api/auth/login';
-      const data = await apiRequest<{ authenticated: boolean; username: string; csrfToken: string }>(endpoint, {
+      const data = await apiRequest<{
+        authenticated: boolean;
+        username: string;
+        role?: UserRole;
+        csrfToken: string;
+      }>(endpoint, {
         method: 'POST',
         body: { username, password },
       });
       setCsrfToken(data.csrfToken);
-      onAuthenticated({ username: data.username, csrfToken: data.csrfToken });
+      onAuthenticated({
+        username: data.username,
+        role: data.role === 'operator' ? 'operator' : 'admin',
+        csrfToken: data.csrfToken,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Authentication failed.');
     } finally {
@@ -83,7 +92,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ session, onAuthenticated, on
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-              Admin Username
+              {isSetup ? 'Admin Username' : 'Username'}
             </label>
             <input
               type="text"
@@ -106,7 +115,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ session, onAuthenticated, on
               autoComplete={isSetup ? 'new-password' : 'current-password'}
               minLength={isSetup ? 8 : 1}
               required
-              placeholder={isSetup ? 'Minimum 8 characters' : 'Enter admin password'}
+              placeholder={isSetup ? 'Minimum 8 characters' : 'Enter account password'}
               className="w-full h-10 px-3 text-sm font-mono bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md text-slate-900 dark:text-[#E6EDF3] focus:outline-none focus:ring-2 focus:ring-amber-500/50 focus:border-amber-500"
             />
           </div>

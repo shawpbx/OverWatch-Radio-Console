@@ -186,7 +186,11 @@ sudo bash ./install.sh --with-asl3 --with-caddy`;
 
 const CLI_UPDATE_CMD = `sudo /opt/overwatch/app/install.sh --update`;
 
-export const AboutCreditsView: React.FC = () => {
+interface AboutCreditsViewProps {
+  isAdmin?: boolean;
+}
+
+export const AboutCreditsView: React.FC<AboutCreditsViewProps> = ({ isAdmin = true }) => {
   const [tab, setTab] = useState<'install' | 'credits' | 'license'>('install');
   const [docs, setDocs] = useState<CoreDocsPayload | null>(null);
   const [updateStatus, setUpdateStatus] = useState<GitHubUpdateStatus | null>(null);
@@ -381,19 +385,21 @@ export const AboutCreditsView: React.FC = () => {
                   <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
                   <span>Check GitHub</span>
                 </button>
-                <button
-                  type="button"
-                  disabled={applyingUpdate || checkingUpdate || !updateStatus?.canSelfUpdate}
-                  onClick={() => void handleApplyGitHubUpdate()}
-                  className="px-3.5 py-1.5 text-xs font-semibold rounded bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 flex items-center gap-1.5 cursor-pointer"
-                >
-                  {applyingUpdate ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <ArrowUpCircle className="w-3.5 h-3.5" />
-                  )}
-                  <span>{applyingUpdate ? 'Updating...' : 'Update from GitHub'}</span>
-                </button>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    disabled={applyingUpdate || checkingUpdate || !updateStatus?.canSelfUpdate}
+                    onClick={() => void handleApplyGitHubUpdate()}
+                    className="px-3.5 py-1.5 text-xs font-semibold rounded bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {applyingUpdate ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <ArrowUpCircle className="w-3.5 h-3.5" />
+                    )}
+                    <span>{applyingUpdate ? 'Updating...' : 'Update from GitHub'}</span>
+                  </button>
+                )}
               </div>
             </div>
 

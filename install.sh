@@ -412,6 +412,8 @@ ${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl status overwatch-*
 ${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl start asterisk
 ${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl stop asterisk
 ${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart asterisk
+${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl reboot
+${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff
 ${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/journalctl -u overwatch-* *
 ${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/asl3-update-nodelist
 EOF

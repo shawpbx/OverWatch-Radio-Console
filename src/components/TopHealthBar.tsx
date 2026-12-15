@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { LogOut, Menu, Moon, Sun } from 'lucide-react';
-import type { HostHealth, StationIdentity } from '../types';
+import type { HostHealth, StationIdentity, UserRole } from '../types';
 
 interface TopHealthBarProps {
   station: StationIdentity;
   health: HostHealth;
   sseConnected: boolean;
   username: string;
+  role: UserRole;
   darkMode: boolean;
   onToggleTheme: () => void;
   onOpenMobileNav: () => void;
@@ -20,6 +21,7 @@ export const TopHealthBar: React.FC<TopHealthBarProps> = ({
   health,
   sseConnected,
   username,
+  role,
   darkMode,
   onToggleTheme,
   onOpenMobileNav,
@@ -27,6 +29,7 @@ export const TopHealthBar: React.FC<TopHealthBarProps> = ({
   onJumpToSystemd,
   onLogout,
 }) => {
+  const isAdmin = role === 'admin';
   const [stationClock, setStationClock] = useState('');
 
   useEffect(() => {
@@ -129,33 +132,55 @@ export const TopHealthBar: React.FC<TopHealthBarProps> = ({
           ·
         </span>
 
-        <button
-          type="button"
-          onClick={onJumpToSystemd}
-          className="flex items-center gap-1.5 hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap cursor-pointer"
-        >
-          <span className="text-slate-400 dark:text-[#667489]">SVC</span>
-          <span className="text-emerald-600 dark:text-emerald-400 font-medium">
-            {health.runningServices}/{health.totalServices} Running
-          </span>
-        </button>
+        {isAdmin ? (
+          <button
+            type="button"
+            onClick={onJumpToSystemd}
+            className="flex items-center gap-1.5 hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <span className="text-slate-400 dark:text-[#667489]">SVC</span>
+            <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+              {health.runningServices}/{health.totalServices} Running
+            </span>
+          </button>
+        ) : (
+          <div className="flex items-center gap-1.5 whitespace-nowrap">
+            <span className="text-slate-400 dark:text-[#667489]">SVC</span>
+            <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+              {health.runningServices}/{health.totalServices} Running
+            </span>
+          </div>
+        )}
 
         <span className="text-slate-300 dark:text-[#243044]" aria-hidden="true">
           ·
         </span>
 
-        <button
-          type="button"
-          onClick={onJumpToPorts}
-          className={`flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
-            hasConflicts
-              ? 'text-rose-600 dark:text-rose-400 font-semibold'
-              : 'text-emerald-600 dark:text-emerald-400 font-medium'
-          }`}
-        >
-          <span className="text-slate-400 dark:text-[#667489] font-normal">PORTS</span>
-          <span>{hasConflicts ? `${health.portConflicts} Conflict${health.portConflicts > 1 ? 's' : ''}` : 'Clear'}</span>
-        </button>
+        {isAdmin ? (
+          <button
+            type="button"
+            onClick={onJumpToPorts}
+            className={`flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+              hasConflicts
+                ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                : 'text-emerald-600 dark:text-emerald-400 font-medium'
+            }`}
+          >
+            <span className="text-slate-400 dark:text-[#667489] font-normal">PORTS</span>
+            <span>{hasConflicts ? `${health.portConflicts} Conflict${health.portConflicts > 1 ? 's' : ''}` : 'Clear'}</span>
+          </button>
+        ) : (
+          <div
+            className={`flex items-center gap-1.5 whitespace-nowrap ${
+              hasConflicts
+                ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                : 'text-emerald-600 dark:text-emerald-400 font-medium'
+            }`}
+          >
+            <span className="text-slate-400 dark:text-[#667489] font-normal">PORTS</span>
+            <span>{hasConflicts ? `${health.portConflicts} Conflict${health.portConflicts > 1 ? 's' : ''}` : 'Clear'}</span>
+          </div>
+        )}
       </div>
 
       {/* Right: SSE Live Stream + Theme + Sign Out */}
@@ -184,7 +209,7 @@ export const TopHealthBar: React.FC<TopHealthBarProps> = ({
         <button
           type="button"
           onClick={onLogout}
-          title={`Signed in as ${username}`}
+          title={`Signed in as ${username} (${isAdmin ? 'Administrator' : 'Standard Operator'})`}
           className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-[#9AA7B8] hover:text-slate-900 dark:hover:text-white border border-slate-200 dark:border-[#1E2736] rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <LogOut className="w-3.5 h-3.5" />

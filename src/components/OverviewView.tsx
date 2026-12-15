@@ -22,6 +22,7 @@ interface OverviewViewProps {
   instances: ManagedInstance[];
   audioTargets: AudioTarget[];
   sseFeed: SSEFeedItem[];
+  isAdmin: boolean;
   onKeyUpTarget: (targetId: string) => Promise<void>;
   onNavigate: (nav: string) => void;
 }
@@ -44,6 +45,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
   instances,
   audioTargets,
   sseFeed,
+  isAdmin,
   onKeyUpTarget,
   onNavigate,
 }) => {
@@ -154,7 +156,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               >
                 {audioTargets[0].busy ? 'Target Keyed (TX)...' : `Key Up ${audioTargets[0].name}`}
               </button>
-            ) : (
+            ) : isAdmin ? (
               <button
                 type="button"
                 onClick={() => onNavigate('plugins')}
@@ -162,6 +164,10 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
               >
                 Enable Plugin to Expose Audio Target
               </button>
+            ) : (
+              <span className="text-xs font-mono text-slate-500 dark:text-[#8B98A9] whitespace-nowrap">
+                No Audio Targets Registered
+              </span>
             )}
           </div>
         </div>
@@ -197,47 +203,79 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => onNavigate('ports')}
-          className="text-left border border-slate-200 dark:border-[#1E2736] hover:border-slate-300 dark:hover:border-[#2E3C54] bg-white dark:bg-[#10151E] rounded-lg p-4 transition-colors cursor-pointer"
-        >
-          <div className="text-xs text-slate-500 dark:text-[#8B98A9]">Central Port Broker</div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-mono font-semibold tabular-nums text-slate-900 dark:text-[#E6EDF3]">
-              {ports.leases.length}
-            </span>
-            <span className="text-xs font-mono text-slate-500 dark:text-[#8B98A9]">Active Leases</span>
-          </div>
-          <div
-            className={`mt-2 text-xs font-mono ${
-              ports.conflicts.length > 0
-                ? 'text-rose-500 font-semibold'
-                : 'text-emerald-600 dark:text-emerald-400'
-            }`}
+        {isAdmin ? (
+          <button
+            type="button"
+            onClick={() => onNavigate('ports')}
+            className="text-left border border-slate-200 dark:border-[#1E2736] hover:border-slate-300 dark:hover:border-[#2E3C54] bg-white dark:bg-[#10151E] rounded-lg p-4 transition-colors cursor-pointer"
           >
-            {ports.conflicts.length > 0
-              ? `${ports.conflicts.length} Conflict Detected`
-              : `${ports.pools.length} Pools · ${ports.hostSockets.length} Host Sockets · Clear`}
+            <div className="text-xs text-slate-500 dark:text-[#8B98A9]">Central Port Broker</div>
+            <div className="mt-2 flex items-baseline gap-2">
+              <span className="text-2xl font-mono font-semibold tabular-nums text-slate-900 dark:text-[#E6EDF3]">
+                {ports.leases.length}
+              </span>
+              <span className="text-xs font-mono text-slate-500 dark:text-[#8B98A9]">Active Leases</span>
+            </div>
+            <div
+              className={`mt-2 text-xs font-mono ${
+                ports.conflicts.length > 0
+                  ? 'text-rose-500 font-semibold'
+                  : 'text-emerald-600 dark:text-emerald-400'
+              }`}
+            >
+              {ports.conflicts.length > 0
+                ? `${ports.conflicts.length} Conflict Detected`
+                : `${ports.pools.length} Pools · ${ports.hostSockets.length} Host Sockets · Clear`}
+            </div>
+          </button>
+        ) : (
+          <div className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg p-4">
+            <div className="text-xs text-slate-500 dark:text-[#8B98A9]">Port Broker Status</div>
+            <div className="mt-2 flex items-baseline gap-2">
+              <span className="text-2xl font-mono font-semibold tabular-nums text-slate-900 dark:text-[#E6EDF3]">
+                {health.portConflicts === 0 ? 'Clear' : `${health.portConflicts}`}
+              </span>
+              <span className="text-xs font-mono text-slate-500 dark:text-[#8B98A9]">
+                {health.portConflicts === 0 ? 'No Conflicts' : 'Conflicts'}
+              </span>
+            </div>
+            <div className="mt-2 text-xs font-mono text-slate-500 dark:text-[#8B98A9]">
+              Managed by Administrator
+            </div>
           </div>
-        </button>
+        )}
 
-        <button
-          type="button"
-          onClick={() => onNavigate('plugins')}
-          className="text-left border border-slate-200 dark:border-[#1E2736] hover:border-slate-300 dark:hover:border-[#2E3C54] bg-white dark:bg-[#10151E] rounded-lg p-4 transition-colors cursor-pointer"
-        >
-          <div className="text-xs text-slate-500 dark:text-[#8B98A9]">Plugins & Managed Units</div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-mono font-semibold tabular-nums text-slate-900 dark:text-[#E6EDF3]">
-              {enabledPlugins}/{plugins.length}
-            </span>
-            <span className="text-xs font-mono text-slate-500 dark:text-[#8B98A9]">Plugins Active</span>
+        {isAdmin ? (
+          <button
+            type="button"
+            onClick={() => onNavigate('plugins')}
+            className="text-left border border-slate-200 dark:border-[#1E2736] hover:border-slate-300 dark:hover:border-[#2E3C54] bg-white dark:bg-[#10151E] rounded-lg p-4 transition-colors cursor-pointer"
+          >
+            <div className="text-xs text-slate-500 dark:text-[#8B98A9]">Plugins & Managed Units</div>
+            <div className="mt-2 flex items-baseline gap-2">
+              <span className="text-2xl font-mono font-semibold tabular-nums text-slate-900 dark:text-[#E6EDF3]">
+                {enabledPlugins}/{plugins.length}
+              </span>
+              <span className="text-xs font-mono text-slate-500 dark:text-[#8B98A9]">Plugins Active</span>
+            </div>
+            <div className="mt-2 text-xs font-mono text-slate-500 dark:text-[#8B98A9]">
+              {instances.filter((i) => i.state === 'active').length}/{instances.length} Systemd Units · {audioTargets.length} Audio Targets
+            </div>
+          </button>
+        ) : (
+          <div className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg p-4">
+            <div className="text-xs text-slate-500 dark:text-[#8B98A9]">Plugins & Services</div>
+            <div className="mt-2 flex items-baseline gap-2">
+              <span className="text-2xl font-mono font-semibold tabular-nums text-slate-900 dark:text-[#E6EDF3]">
+                {enabledPlugins}/{plugins.length}
+              </span>
+              <span className="text-xs font-mono text-slate-500 dark:text-[#8B98A9]">Plugins Active</span>
+            </div>
+            <div className="mt-2 text-xs font-mono text-slate-500 dark:text-[#8B98A9]">
+              {health.runningServices}/{health.totalServices} Units · {audioTargets.length} Audio Targets
+            </div>
           </div>
-          <div className="mt-2 text-xs font-mono text-slate-500 dark:text-[#8B98A9]">
-            {instances.filter((i) => i.state === 'active').length}/{instances.length} Systemd Units · {audioTargets.length} Audio Targets
-          </div>
-        </button>
+        )}
       </section>
 
       {/* Main Split: Last Heard Table + Live SSE Event Bus Stream */}

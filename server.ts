@@ -11,15 +11,20 @@ import {
   claimInitialAdminPassword,
   clearLoginRateLimit,
   clearSessionCookie,
+  createConsoleUser,
   createSession,
+  deleteConsoleUser,
   getSessionFromRequest,
   isAuthInitialized,
   isEnvPasswordConfigured,
+  listConsoleUsers,
   requireAdminAuth,
+  requireAdminRole,
   requireCsrfProtection,
   revokeSession,
   setSessionCookie,
-  verifyPassword,
+  updateConsoleUser,
+  verifyUserCredentials,
 } from './server/auth.ts';
 import { store } from './server/store.ts';
 import { eventBus } from './server/eventBus.ts';
@@ -43,6 +48,7 @@ import {
 } from './server/stationLookup.ts';
 import { applyGitHubUpdate, getGitHubUpdateStatus } from './server/updater.ts';
 import { getPublicAsl3DashboardStatus } from './server/publicDashboard.ts';
+import { rebootHost, shutdownHost, stopAllManagedServices } from './server/systemControl.ts';
 
 function getCurrentHealth() {
   const counts = systemdEngine.getRunningCounts();
@@ -94,6 +100,7 @@ async function startServer() {
       initialized,
       authenticated: Boolean(session),
       username: session?.username || null,
+      role: session?.role || null,
       csrfToken: session?.csrfToken || null,
       envOverride: isEnvPasswordConfigured(),
       stationCallsign: store.get().station.callsign,
@@ -107,11 +114,12 @@ async function startServer() {
       res.status(400).json({ error: result.error });
       return;
     }
-    const session = createSession(store.get().auth.username);
+    const session = createSession(store.get().auth.username, 'admin');
     setSessionCookie(res, session);
     res.status(201).json({
       authenticated: true,
       username: session.username,
+      role: session.role,
       csrfToken: session.csrfToken,
     });
   });
@@ -127,20 +135,20 @@ async function startServer() {
       return;
     }
     const { username, password } = req.body || {};
-    const expectedUser = store.get().auth.username;
-    const providedUser = String(username || '').trim().toLowerCase();
+    const authResult = verifyUserCredentials(String(username || ''), String(password || ''));
 
-    if ((providedUser && providedUser !== expectedUser) || !verifyPassword(String(password || ''))) {
+    if (!authResult.ok) {
       res.status(401).json({ error: 'Invalid operator credentials.' });
       return;
     }
 
     clearLoginRateLimit(clientIp);
-    const session = createSession(expectedUser);
+    const session = createSession(authResult.username, authResult.role);
     setSessionCookie(res, session);
     res.json({
       authenticated: true,
       username: session.username,
+      role: session.role,
       csrfToken: session.csrfToken,
     });
   });
@@ -169,36 +177,119 @@ async function startServer() {
   // =========================================================================
   // UNIFIED SSE EVENT BUS (Fail-Closed Auth)
   // =========================================================================
-  app.get('/api/events', requireAdminAuth, (_req, res) => {
+  app.get('/api/events', requireAdminAuth, (req, res) => {
+    const isAdmin = req.adminSession?.role === 'admin';
     eventBus.addClient(res, {
       health: getCurrentHealth(),
       station: store.get().station,
       plugins: pluginRegistry.listPlugins(),
       audioTargets: audioRegistry.listTargets(),
-      instances: systemdEngine.listInstances(),
+      instances: isAdmin ? systemdEngine.listInstances() : [],
     });
   });
 
   // =========================================================================
-  // CORE API ROUTES (Fail-Closed Auth + CSRF Protection)
+  // CORE API ROUTES (Fail-Closed Auth + CSRF Protection + RBAC)
   // =========================================================================
   const coreRouter = express.Router();
   coreRouter.use(requireAdminAuth, requireCsrfProtection);
 
-  // Full bootstrap state
-  coreRouter.get('/bootstrap', (_req, res) => {
+  // Full bootstrap state (sanitizes admin-only port & systemd details for non-admin operators)
+  coreRouter.get('/bootstrap', (req, res) => {
+    const isAdmin = req.adminSession?.role === 'admin';
     res.json({
       station: store.get().station,
       health: getCurrentHealth(),
       radioState: eventBus.getRadioState(),
       lastHeard: store.get().lastHeard.slice(0, 50),
-      ports: portBroker.getSummary(),
+      ports: isAdmin
+        ? portBroker.getSummary()
+        : {
+            pools: [],
+            leases: [],
+            hostSockets: [],
+            scannedAt: new Date().toISOString(),
+            scanSource: 'proc-net' as const,
+            conflicts: [],
+          },
       plugins: pluginRegistry.listPlugins(),
       systemdPolicy: systemdEngine.getPolicy(),
-      instances: systemdEngine.listInstances(),
+      instances: isAdmin ? systemdEngine.listInstances() : [],
       jobs: coreScheduler.listJobs(),
       audioTargets: audioRegistry.listTargets(),
     });
+  });
+
+  // System Power & Global Service Control (Administrator-only RBAC)
+  coreRouter.post('/system/stop-all', requireAdminRole, async (req, res) => {
+    try {
+      const actor = req.adminSession?.username || 'admin';
+      const result = await stopAllManagedServices(actor);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to stop managed services.' });
+    }
+  });
+
+  coreRouter.post('/system/reboot', requireAdminRole, async (req, res) => {
+    try {
+      const actor = req.adminSession?.username || 'admin';
+      const result = await rebootHost(actor);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to reboot host.' });
+    }
+  });
+
+  coreRouter.post('/system/shutdown', requireAdminRole, async (req, res) => {
+    try {
+      const actor = req.adminSession?.username || 'admin';
+      const result = await shutdownHost(actor);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to shut down host.' });
+    }
+  });
+
+  // Console User Accounts & RBAC Role Management (Administrator-only)
+  coreRouter.get('/users', requireAdminRole, (_req, res) => {
+    res.json({ users: listConsoleUsers() });
+  });
+
+  coreRouter.post('/users', requireAdminRole, (req, res) => {
+    const { username, password, role } = req.body || {};
+    const result = createConsoleUser({
+      username: String(username || ''),
+      password: String(password || ''),
+      role: role === 'admin' ? 'admin' : 'operator',
+    });
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.status(201).json({ user: result.user, users: listConsoleUsers() });
+  });
+
+  coreRouter.patch('/users/:userId', requireAdminRole, (req, res) => {
+    const { role, password } = req.body || {};
+    const result = updateConsoleUser(req.params.userId, {
+      role: role !== undefined ? (role === 'admin' ? 'admin' : 'operator') : undefined,
+      password: password !== undefined ? String(password) : undefined,
+    });
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json({ user: result.user, users: listConsoleUsers() });
+  });
+
+  coreRouter.delete('/users/:userId', requireAdminRole, (req, res) => {
+    const result = deleteConsoleUser(req.params.userId);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true, deletedUsername: result.deletedUsername, users: listConsoleUsers() });
   });
 
   // Health telemetry
@@ -211,7 +302,7 @@ async function startServer() {
     res.json(store.get().station);
   });
 
-  coreRouter.put('/station', (req, res) => {
+  coreRouter.put('/station', requireAdminRole, (req, res) => {
     const body = req.body || {};
     const callsign = String(body.callsign || '').trim().toUpperCase();
     const dmrId = String(body.dmrId || '').trim();
@@ -294,16 +385,16 @@ async function startServer() {
     }
   });
 
-  // Central Port Broker
-  coreRouter.get('/ports', (_req, res) => {
+  // Central Port Broker (Administrator-only RBAC)
+  coreRouter.get('/ports', requireAdminRole, (_req, res) => {
     res.json(portBroker.getSummary());
   });
 
-  coreRouter.post('/ports/scan', (_req, res) => {
+  coreRouter.post('/ports/scan', requireAdminRole, (_req, res) => {
     res.json(portBroker.getSummary());
   });
 
-  coreRouter.post('/ports/pools', (req, res) => {
+  coreRouter.post('/ports/pools', requireAdminRole, (req, res) => {
     try {
       const { id, name, protocol, startPort, endPort, description } = req.body || {};
       const pool = portBroker.createPool({
@@ -320,7 +411,7 @@ async function startServer() {
     }
   });
 
-  coreRouter.post('/ports/allocate', (req, res) => {
+  coreRouter.post('/ports/allocate', requireAdminRole, (req, res) => {
     try {
       const { poolId, ownerPlugin, label, instanceSlug, preferredPort } = req.body || {};
       const lease = portBroker.allocateFromPool({
@@ -336,7 +427,7 @@ async function startServer() {
     }
   });
 
-  coreRouter.post('/ports/leases', (req, res) => {
+  coreRouter.post('/ports/leases', requireAdminRole, (req, res) => {
     try {
       const { port, protocol, ownerPlugin, label, instanceSlug, allowConflict } = req.body || {};
       const lease = portBroker.createManualLease({
@@ -353,7 +444,7 @@ async function startServer() {
     }
   });
 
-  coreRouter.delete('/ports/leases/:leaseId', (req, res) => {
+  coreRouter.delete('/ports/leases/:leaseId', requireAdminRole, (req, res) => {
     try {
       const removed = portBroker.releaseLease(req.params.leaseId);
       if (!removed) {
@@ -366,12 +457,12 @@ async function startServer() {
     }
   });
 
-  // Plugin Registry & Dependency Tree
+  // Plugin Registry & Dependency Tree (mutations require Administrator RBAC)
   coreRouter.get('/plugins', (_req, res) => {
     res.json(pluginRegistry.listPlugins());
   });
 
-  coreRouter.post('/plugins/:pluginId/:action', async (req, res) => {
+  coreRouter.post('/plugins/:pluginId/:action', requireAdminRole, async (req, res) => {
     const { pluginId, action } = req.params;
     try {
       let updated;
@@ -396,8 +487,8 @@ async function startServer() {
     }
   });
 
-  // Systemd & Instance Isolation Engine
-  coreRouter.get('/systemd', (_req, res) => {
+  // Systemd & Instance Isolation Engine (Administrator-only RBAC)
+  coreRouter.get('/systemd', requireAdminRole, (_req, res) => {
     res.json({
       hostMode: systemdEngine.getHostMode(),
       policy: systemdEngine.getPolicy(),
@@ -405,7 +496,7 @@ async function startServer() {
     });
   });
 
-  coreRouter.put('/systemd/policy', (req, res) => {
+  coreRouter.put('/systemd/policy', requireAdminRole, (req, res) => {
     try {
       const updated = systemdEngine.updatePolicy(req.body || {});
       res.json(updated);
@@ -414,7 +505,7 @@ async function startServer() {
     }
   });
 
-  coreRouter.post('/systemd/units/:unitName/:action', async (req, res) => {
+  coreRouter.post('/systemd/units/:unitName/:action', requireAdminRole, async (req, res) => {
     const { unitName, action } = req.params;
     if (!['start', 'stop', 'restart', 'enable', 'disable'].includes(action)) {
       res.status(400).json({ error: 'Invalid systemd action.' });
@@ -431,7 +522,7 @@ async function startServer() {
     }
   });
 
-  coreRouter.get('/systemd/units/:unitName/journal', async (req, res) => {
+  coreRouter.get('/systemd/units/:unitName/journal', requireAdminRole, async (req, res) => {
     try {
       const lines = Number(req.query.lines || 60);
       const entries = await systemdEngine.readJournal(req.params.unitName, lines);
@@ -522,13 +613,13 @@ async function startServer() {
     res.json(target);
   });
 
-  // Backup & Restore
-  coreRouter.get('/backup/export', (_req, res) => {
+  // Backup & Restore (Administrator-only RBAC)
+  coreRouter.get('/backup/export', requireAdminRole, (_req, res) => {
     const snapshot = exportSnapshot();
     res.json(snapshot);
   });
 
-  coreRouter.post('/backup/restore', async (req, res) => {
+  coreRouter.post('/backup/restore', requireAdminRole, async (req, res) => {
     try {
       const summary = await importSnapshot(req.body);
       res.json({ ok: true, summary });
@@ -552,13 +643,13 @@ async function startServer() {
     });
   });
 
-  // GitHub Update Checker & Self-Updater (Fail-Closed Auth + CSRF)
+  // GitHub Update Checker & Self-Updater (Fail-Closed Auth + CSRF + Admin RBAC for apply)
   coreRouter.get('/update/status', async (_req, res) => {
     const status = await getGitHubUpdateStatus();
     res.json(status);
   });
 
-  coreRouter.post('/update/apply', async (_req, res) => {
+  coreRouter.post('/update/apply', requireAdminRole, async (_req, res) => {
     try {
       const result = await applyGitHubUpdate();
       res.status(result.ok ? 200 : 400).json(result);

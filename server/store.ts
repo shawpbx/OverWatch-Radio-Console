@@ -13,6 +13,7 @@ export function createDefaultState(): OverWatchPersistedState {
       username: 'admin',
       passwordHash: null,
       createdAt: null,
+      users: [],
     },
     station: {
       callsign: 'W1AW',
@@ -240,7 +241,11 @@ class StateStore {
       return {
         ...defaults,
         ...parsed,
-        auth: { ...defaults.auth, ...(parsed.auth || {}) },
+        auth: {
+          ...defaults.auth,
+          ...(parsed.auth || {}),
+          users: Array.isArray(parsed.auth?.users) ? parsed.auth.users : [],
+        },
         station: { ...defaults.station, ...(parsed.station || {}) },
         systemdPolicy: { ...defaults.systemdPolicy, ...(parsed.systemdPolicy || {}) },
         portPools: Array.isArray(parsed.portPools) ? parsed.portPools : defaults.portPools,

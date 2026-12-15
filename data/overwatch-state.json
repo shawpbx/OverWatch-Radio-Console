@@ -3,7 +3,8 @@
   "auth": {
     "username": "admin",
     "passwordHash": null,
-    "createdAt": null
+    "createdAt": null,
+    "users": []
   },
   "station": {
     "callsign": "KE6UPI",
@@ -234,8 +235,8 @@
       "instanceDir": "/opt/overwatch/instances/asl3-core",
       "enabledAtBoot": false,
       "state": "active",
-      "pid": 760,
-      "startedAt": "2026-12-15T14:41:08.876Z",
+      "pid": 976,
+      "startedAt": "2026-12-15T15:20:52.265Z",
       "lastError": null,
       "description": "AllStarLink 3 Asterisk/app_rpt (Nodes: 599990 · IAX2 UDP 4569)"
     }
@@ -283,11 +284,11 @@
       "actionType": "asl-macro",
       "targetAudioId": null,
       "payload": "asl3-update-nodelist",
-      "lastRunAt": "2026-12-15T14:30:30.312Z",
-      "nextRunAt": "2026-12-15T15:11:08.877Z",
+      "lastRunAt": "2026-12-15T15:13:58.441Z",
+      "nextRunAt": "2026-12-15T15:50:52.266Z",
       "lastStatus": "ok",
       "lastOutput": "Executed asl-macro (asl3-update-nodelist).",
-      "runCount": 6
+      "runCount": 7
     }
   },
   "lastHeard": [

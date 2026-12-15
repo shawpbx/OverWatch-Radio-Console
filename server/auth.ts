@@ -1,13 +1,23 @@
 import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { store } from './store.ts';
+import type { ConsoleUserAccount, UserRole } from './types.ts';
 
 export interface AdminSession {
   id: string;
   username: string;
+  role: UserRole;
   csrfToken: string;
   createdAt: number;
   expiresAt: number;
+}
+
+export interface ConsoleUserSummary {
+  id: string;
+  username: string;
+  role: UserRole;
+  primary: boolean;
+  createdAt: string | null;
 }
 
 declare global {
@@ -47,12 +57,7 @@ function timingSafeStringEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(hashA, hashB);
 }
 
-export function verifyPassword(password: string): boolean {
-  const envPass = process.env.OVERWATCH_ADMIN_PASSWORD?.trim();
-  if (envPass && envPass.length > 0) {
-    return timingSafeStringEqual(password, envPass);
-  }
-  const stored = store.get().auth.passwordHash;
+function verifyScryptHash(password: string, stored: string | null | undefined): boolean {
   if (!stored || !stored.includes(':')) {
     return false;
   }
@@ -62,6 +67,43 @@ export function verifyPassword(password: string): boolean {
   const expected = Buffer.from(expectedHex, 'hex');
   if (derived.length !== expected.length) return false;
   return crypto.timingSafeEqual(derived, expected);
+}
+
+export function verifyPassword(password: string): boolean {
+  const envPass = process.env.OVERWATCH_ADMIN_PASSWORD?.trim();
+  if (envPass && envPass.length > 0) {
+    return timingSafeStringEqual(password, envPass);
+  }
+  return verifyScryptHash(password, store.get().auth.passwordHash);
+}
+
+export function verifyUserCredentials(
+  rawUsername: string,
+  password: string
+): { ok: true; username: string; role: UserRole } | { ok: false } {
+  const auth = store.get().auth;
+  const primaryUser = (auth.username || 'admin').trim().toLowerCase();
+  const providedUser = rawUsername.trim().toLowerCase();
+
+  // Primary administrator account (also accepts blank username for legacy compatibility)
+  if (!providedUser || providedUser === primaryUser) {
+    if (verifyPassword(password)) {
+      return { ok: true, username: primaryUser, role: 'admin' };
+    }
+    return { ok: false };
+  }
+
+  // Secondary RBAC console accounts (admin or standard operator)
+  const users = Array.isArray(auth.users) ? auth.users : [];
+  const account = users.find((u) => u.username.trim().toLowerCase() === providedUser);
+  if (!account) {
+    return { ok: false };
+  }
+  if (!verifyScryptHash(password, account.passwordHash)) {
+    return { ok: false };
+  }
+  const role: UserRole = account.role === 'admin' ? 'admin' : 'operator';
+  return { ok: true, username: account.username, role };
 }
 
 export function claimInitialAdminPassword(username: string, password: string): { ok: boolean; error?: string } {
@@ -79,8 +121,147 @@ export function claimInitialAdminPassword(username: string, password: string): {
   state.auth.username = cleanUser;
   state.auth.passwordHash = hashPassword(password);
   state.auth.createdAt = new Date().toISOString();
+  if (!Array.isArray(state.auth.users)) {
+    state.auth.users = [];
+  }
   store.save();
   return { ok: true };
+}
+
+export function listConsoleUsers(): ConsoleUserSummary[] {
+  const auth = store.get().auth;
+  const primary: ConsoleUserSummary = {
+    id: 'primary-admin',
+    username: auth.username || 'admin',
+    role: 'admin',
+    primary: true,
+    createdAt: auth.createdAt || null,
+  };
+  const additional: ConsoleUserSummary[] = (Array.isArray(auth.users) ? auth.users : []).map((u) => ({
+    id: u.id,
+    username: u.username,
+    role: u.role === 'admin' ? 'admin' : 'operator',
+    primary: false,
+    createdAt: u.createdAt || null,
+  }));
+  return [primary, ...additional];
+}
+
+export function revokeSessionsForUsername(username: string): void {
+  const target = username.trim().toLowerCase();
+  for (const [sid, session] of sessions.entries()) {
+    if (session.username.trim().toLowerCase() === target) {
+      sessions.delete(sid);
+    }
+  }
+}
+
+export function createConsoleUser(params: {
+  username: string;
+  password: string;
+  role: UserRole;
+}): { ok: true; user: ConsoleUserSummary } | { ok: false; error: string } {
+  const cleanUser = String(params.username || '').trim().toLowerCase();
+  if (!/^[a-z0-9_-]{3,24}$/.test(cleanUser)) {
+    return { ok: false, error: 'Username must be 3–24 characters (letters, numbers, hyphen, underscore).' };
+  }
+  if (typeof params.password !== 'string' || params.password.length < 8 || params.password.length > 128) {
+    return { ok: false, error: 'Password must be between 8 and 128 characters.' };
+  }
+  const role: UserRole = params.role === 'admin' ? 'admin' : 'operator';
+
+  const state = store.get();
+  if (!Array.isArray(state.auth.users)) {
+    state.auth.users = [];
+  }
+  const primaryUser = (state.auth.username || 'admin').trim().toLowerCase();
+  if (cleanUser === primaryUser || state.auth.users.some((u) => u.username.toLowerCase() === cleanUser)) {
+    return { ok: false, error: `Account "${cleanUser}" already exists.` };
+  }
+
+  const account: ConsoleUserAccount = {
+    id: `usr_${crypto.randomBytes(6).toString('hex')}`,
+    username: cleanUser,
+    role,
+    passwordHash: hashPassword(params.password),
+    createdAt: new Date().toISOString(),
+  };
+  state.auth.users.push(account);
+  store.save();
+
+  return {
+    ok: true,
+    user: {
+      id: account.id,
+      username: account.username,
+      role: account.role,
+      primary: false,
+      createdAt: account.createdAt,
+    },
+  };
+}
+
+export function updateConsoleUser(
+  userId: string,
+  patch: { role?: UserRole; password?: string }
+): { ok: true; user: ConsoleUserSummary } | { ok: false; error: string } {
+  if (userId === 'primary-admin') {
+    return { ok: false, error: 'Primary administrator role cannot be downgraded.' };
+  }
+  const state = store.get();
+  const users = Array.isArray(state.auth.users) ? state.auth.users : [];
+  const account = users.find((u) => u.id === userId);
+  if (!account) {
+    return { ok: false, error: 'User account not found.' };
+  }
+
+  let revokeExisting = false;
+  if (patch.role !== undefined) {
+    const nextRole: UserRole = patch.role === 'admin' ? 'admin' : 'operator';
+    if (nextRole !== account.role) {
+      account.role = nextRole;
+      revokeExisting = true;
+    }
+  }
+  if (patch.password !== undefined && patch.password.length > 0) {
+    if (typeof patch.password !== 'string' || patch.password.length < 8 || patch.password.length > 128) {
+      return { ok: false, error: 'Password must be between 8 and 128 characters.' };
+    }
+    account.passwordHash = hashPassword(patch.password);
+    revokeExisting = true;
+  }
+
+  store.save();
+  if (revokeExisting) {
+    revokeSessionsForUsername(account.username);
+  }
+
+  return {
+    ok: true,
+    user: {
+      id: account.id,
+      username: account.username,
+      role: account.role,
+      primary: false,
+      createdAt: account.createdAt,
+    },
+  };
+}
+
+export function deleteConsoleUser(userId: string): { ok: true; deletedUsername: string } | { ok: false; error: string } {
+  if (userId === 'primary-admin') {
+    return { ok: false, error: 'Primary administrator account cannot be deleted.' };
+  }
+  const state = store.get();
+  const users = Array.isArray(state.auth.users) ? state.auth.users : [];
+  const idx = users.findIndex((u) => u.id === userId);
+  if (idx === -1) {
+    return { ok: false, error: 'User account not found.' };
+  }
+  const [removed] = users.splice(idx, 1);
+  store.save();
+  revokeSessionsForUsername(removed.username);
+  return { ok: true, deletedUsername: removed.username };
 }
 
 export function checkLoginRateLimit(ip: string): boolean {
@@ -115,11 +296,12 @@ export function parseCookies(req: Request): Record<string, string> {
   return result;
 }
 
-export function createSession(username: string): AdminSession {
+export function createSession(username: string, role: UserRole = 'admin'): AdminSession {
   const now = Date.now();
   const session: AdminSession = {
     id: crypto.randomBytes(32).toString('hex'),
     username,
+    role,
     csrfToken: crypto.randomBytes(32).toString('hex'),
     createdAt: now,
     expiresAt: now + SESSION_TTL_MS,
@@ -241,6 +423,25 @@ export function requireAdminAuth(req: Request, res: Response, next: NextFunction
     return;
   }
   req.adminSession = session;
+  next();
+}
+
+/**
+ * Role-Based Access Control (RBAC) guard enforcing Administrator-only privileges.
+ * Returns HTTP 403 Forbidden for authenticated standard operator sessions.
+ */
+export function requireAdminRole(req: Request, res: Response, next: NextFunction): void {
+  const session = req.adminSession || getSessionFromRequest(req);
+  if (!session) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  if (session.role !== 'admin') {
+    res.status(403).json({
+      error: 'Administrator privileges are required to perform this action or access this resource.',
+    });
+    return;
+  }
   next();
 }
 

@@ -1,12 +1,34 @@
 export type Protocol = 'udp' | 'tcp';
+export type UserRole = 'admin' | 'operator';
 
 export interface SessionInfo {
   initialized: boolean;
   authenticated: boolean;
   username: string | null;
+  role: UserRole | null;
   csrfToken: string | null;
   envOverride: boolean;
   stationCallsign: string;
+}
+
+export interface ConsoleUserSummary {
+  id: string;
+  username: string;
+  role: UserRole;
+  primary: boolean;
+  createdAt: string | null;
+}
+
+export interface SystemActionResult {
+  ok: boolean;
+  action: 'stop-all' | 'reboot' | 'shutdown';
+  hostMode: 'systemd' | 'sandbox-managed';
+  scheduled?: boolean;
+  stoppedUnits?: string[];
+  failedUnits?: { unitName: string; error: string }[];
+  asteriskStopped?: boolean;
+  releasedAudioTargets?: string[];
+  message: string;
 }
 
 export interface StationIdentity {

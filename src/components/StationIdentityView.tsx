@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Compass, Loader2, Save, Search } from 'lucide-react';
+import { Compass, Loader2, Lock, Save, Search, Shield, Trash2, UserPlus } from 'lucide-react';
 import { apiRequest } from '../api';
-import type { StationIdentity } from '../types';
+import type { ConsoleUserSummary, StationIdentity, UserRole } from '../types';
 
 interface StationIdentityViewProps {
   station: StationIdentity;
+  isAdmin: boolean;
   onUpdated: (next: StationIdentity) => void;
 }
 
@@ -46,7 +47,11 @@ const COMMON_TIMEZONES = [
   'Australia/Sydney',
 ];
 
-export const StationIdentityView: React.FC<StationIdentityViewProps> = ({ station, onUpdated }) => {
+export const StationIdentityView: React.FC<StationIdentityViewProps> = ({
+  station,
+  isAdmin,
+  onUpdated,
+}) => {
   const [form, setForm] = useState<StationIdentity>({
     ...station,
     nxdnId: station.nxdnId ?? '',
@@ -66,6 +71,33 @@ export const StationIdentityView: React.FC<StationIdentityViewProps> = ({ statio
   const lastLookedUpZip = useRef<string>(station.zipCode.trim());
 
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  // Administrator-only Console Account (RBAC) state
+  const [users, setUsers] = useState<ConsoleUserSummary[]>([]);
+  const [usersLoading, setUsersLoading] = useState(false);
+  const [newUsername, setNewUsername] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [newRole, setNewRole] = useState<UserRole>('operator');
+  const [creatingUser, setCreatingUser] = useState(false);
+  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
+  const [userFeedback, setUserFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  const loadUsers = useCallback(async () => {
+    if (!isAdmin) return;
+    setUsersLoading(true);
+    try {
+      const res = await apiRequest<{ users: ConsoleUserSummary[] }>('/api/core/users');
+      setUsers(res.users || []);
+    } catch {
+      // ignore
+    } finally {
+      setUsersLoading(false);
+    }
+  }, [isAdmin]);
+
+  useEffect(() => {
+    void loadUsers();
+  }, [loadUsers]);
 
   useEffect(() => {
     setForm({
@@ -184,6 +216,7 @@ export const StationIdentityView: React.FC<StationIdentityViewProps> = ({ statio
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isAdmin) return;
     setSaving(true);
     setFeedback(null);
     try {
@@ -203,6 +236,81 @@ export const StationIdentityView: React.FC<StationIdentityViewProps> = ({ statio
     }
   };
 
+  const handleCreateUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAdmin) return;
+    setCreatingUser(true);
+    setUserFeedback(null);
+    try {
+      const res = await apiRequest<{ user: ConsoleUserSummary; users: ConsoleUserSummary[] }>(
+        '/api/core/users',
+        {
+          method: 'POST',
+          body: { username: newUsername, password: newPassword, role: newRole },
+        }
+      );
+      setUsers(res.users);
+      setNewUsername('');
+      setNewPassword('');
+      setNewRole('operator');
+      setUserFeedback({
+        kind: 'ok',
+        text: `Created ${res.user.role === 'admin' ? 'Administrator' : 'Standard Operator'} account "${res.user.username}".`,
+      });
+    } catch (err) {
+      setUserFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to create account.',
+      });
+    } finally {
+      setCreatingUser(false);
+    }
+  };
+
+  const handleToggleUserRole = async (user: ConsoleUserSummary) => {
+    if (!isAdmin || user.primary) return;
+    const nextRole: UserRole = user.role === 'admin' ? 'operator' : 'admin';
+    setUserFeedback(null);
+    try {
+      const res = await apiRequest<{ user: ConsoleUserSummary; users: ConsoleUserSummary[] }>(
+        `/api/core/users/${encodeURIComponent(user.id)}`,
+        {
+          method: 'PATCH',
+          body: { role: nextRole },
+        }
+      );
+      setUsers(res.users);
+      setUserFeedback({
+        kind: 'ok',
+        text: `Updated "${user.username}" to ${nextRole === 'admin' ? 'Administrator' : 'Standard Operator'} (active sessions revoked).`,
+      });
+    } catch (err) {
+      setUserFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to update account role.',
+      });
+    }
+  };
+
+  const handleDeleteUser = async (user: ConsoleUserSummary) => {
+    if (!isAdmin || user.primary) return;
+    setUserFeedback(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; users: ConsoleUserSummary[] }>(
+        `/api/core/users/${encodeURIComponent(user.id)}`,
+        { method: 'DELETE' }
+      );
+      setUsers(res.users);
+      setConfirmDeleteUserId(null);
+      setUserFeedback({ kind: 'ok', text: `Removed account "${user.username}".` });
+    } catch (err) {
+      setUserFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Failed to remove account.',
+      });
+    }
+  };
+
   return (
     <div className="space-y-6 max-w-4xl">
       <div className="pb-4 border-b border-slate-200 dark:border-[#1E2736]">
@@ -214,10 +322,20 @@ export const StationIdentityView: React.FC<StationIdentityViewProps> = ({ statio
         </p>
       </div>
 
+      {!isAdmin && (
+        <div className="flex items-center gap-2.5 p-3.5 rounded-lg border border-slate-200 dark:border-[#1E2736] bg-slate-50 dark:bg-[#10151E] text-xs text-slate-600 dark:text-[#9AA7B8]">
+          <Lock className="w-4 h-4 text-amber-500 shrink-0" />
+          <span>
+            Read-only view. Editing Station Identity or managing console user accounts requires an Administrator account.
+          </span>
+        </div>
+      )}
+
       <form
         onSubmit={handleSave}
         className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg p-6 space-y-6"
       >
+        <fieldset disabled={!isAdmin} className="space-y-6 disabled:opacity-80">
         {/* Section 1: RF Callsign & Digital Voice IDs */}
         <div className="space-y-4">
           <div className="flex items-center justify-between gap-2">
@@ -513,14 +631,16 @@ export const StationIdentityView: React.FC<StationIdentityViewProps> = ({ statio
             <span>Auto-detect timezone & location metadata from ZIP code</span>
           </label>
 
-          <button
-            type="submit"
-            disabled={saving}
-            className="px-4 py-2 bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-semibold text-xs rounded-md transition-colors flex items-center gap-2 whitespace-nowrap cursor-pointer"
-          >
-            <Save className="w-3.5 h-3.5" />
-            <span>{saving ? 'Saving...' : 'Save Station Identity'}</span>
-          </button>
+          {isAdmin && (
+            <button
+              type="submit"
+              disabled={saving}
+              className="px-4 py-2 bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 font-semibold text-xs rounded-md transition-colors flex items-center gap-2 whitespace-nowrap cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" />
+              <span>{saving ? 'Saving...' : 'Save Station Identity'}</span>
+            </button>
+          )}
         </div>
 
         {feedback && (
@@ -534,7 +654,192 @@ export const StationIdentityView: React.FC<StationIdentityViewProps> = ({ statio
             {feedback.text}
           </div>
         )}
+        </fieldset>
       </form>
+
+      {/* Administrator-Only Role-Based Access Control (RBAC) Account Manager */}
+      {isAdmin && (
+        <section className="border border-slate-200 dark:border-[#1E2736] bg-white dark:bg-[#10151E] rounded-lg p-6 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-slate-200 dark:border-[#1E2736]">
+            <div className="flex items-center gap-2.5">
+              <Shield className="w-4 h-4 text-amber-500 shrink-0" />
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-[#E6EDF3]">
+                  Console Accounts &amp; Role Access (RBAC)
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-[#8B98A9]">
+                  Administrators control host power actions and core infrastructure. Standard Operators can manage active radio plugins without host power or system configuration privileges.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-[#1E2736] text-slate-500 dark:text-[#8B98A9]">
+                  <th className="py-2 pr-4 font-medium">Username</th>
+                  <th className="py-2 px-4 font-medium">Role</th>
+                  <th className="py-2 px-4 font-medium">Access Scope</th>
+                  <th className="py-2 pl-4 font-medium text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-[#171F2C]">
+                {usersLoading && users.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="py-4 text-slate-500 dark:text-[#8B98A9]">
+                      Loading accounts...
+                    </td>
+                  </tr>
+                ) : (
+                  users.map((u) => (
+                    <tr key={u.id}>
+                      <td className="py-2.5 pr-4 font-mono font-semibold text-slate-900 dark:text-[#E6EDF3]">
+                        {u.username}
+                        {u.primary && (
+                          <span className="ml-2 font-sans font-normal text-slate-400 dark:text-[#667489]">
+                            · Primary
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono">
+                        <span
+                          className={
+                            u.role === 'admin'
+                              ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                              : 'text-slate-600 dark:text-[#9AA7B8]'
+                          }
+                        >
+                          {u.role === 'admin' ? 'Administrator' : 'Standard Operator'}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-4 text-slate-500 dark:text-[#8B98A9]">
+                        {u.role === 'admin'
+                          ? 'Full access (Radio, Core Platform, Host Power)'
+                          : 'Radio plugins, Overview & Scheduler only'}
+                      </td>
+                      <td className="py-2.5 pl-4 text-right whitespace-nowrap">
+                        {u.primary ? (
+                          <span className="text-[11px] font-mono text-slate-400 dark:text-[#667489]">
+                            Locked
+                          </span>
+                        ) : confirmDeleteUserId === u.id ? (
+                          <span className="inline-flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteUser(u)}
+                              className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white font-medium cursor-pointer"
+                            >
+                              Confirm Remove
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteUserId(null)}
+                              className="px-2 py-1 rounded border border-slate-300 dark:border-[#243044] text-slate-600 dark:text-slate-300 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleUserRole(u)}
+                              className="px-2.5 py-1 rounded border border-slate-300 dark:border-[#243044] text-slate-700 dark:text-slate-300 hover:border-amber-500/50 hover:text-amber-600 dark:hover:text-amber-400 transition-colors cursor-pointer"
+                            >
+                              {u.role === 'admin' ? 'Set Operator' : 'Promote Admin'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteUserId(u.id)}
+                              aria-label={`Remove user ${u.username}`}
+                              className="p-1.5 rounded border border-slate-200 dark:border-[#243044] text-slate-500 hover:text-rose-500 hover:border-rose-500/40 transition-colors cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <form
+            onSubmit={handleCreateUser}
+            className="pt-4 border-t border-slate-200 dark:border-[#1E2736] grid grid-cols-1 md:grid-cols-4 gap-3 items-end"
+          >
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                New Username
+              </label>
+              <input
+                type="text"
+                value={newUsername}
+                onChange={(e) => setNewUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, ''))}
+                required
+                minLength={3}
+                maxLength={24}
+                placeholder="operator1"
+                className="w-full h-9 px-3 text-xs font-mono bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md text-slate-900 dark:text-[#E6EDF3] focus:outline-none focus:border-amber-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                Password (min 8 chars)
+              </label>
+              <input
+                type="password"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                required
+                minLength={8}
+                maxLength={128}
+                placeholder="••••••••"
+                className="w-full h-9 px-3 text-xs font-mono bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md text-slate-900 dark:text-[#E6EDF3] focus:outline-none focus:border-amber-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                Role
+              </label>
+              <select
+                value={newRole}
+                onChange={(e) => setNewRole(e.target.value === 'admin' ? 'admin' : 'operator')}
+                className="w-full h-9 px-3 text-xs bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md text-slate-900 dark:text-[#E6EDF3] focus:outline-none focus:border-amber-500"
+              >
+                <option value="operator">Standard Operator</option>
+                <option value="admin">Administrator</option>
+              </select>
+            </div>
+
+            <button
+              type="submit"
+              disabled={creatingUser}
+              className="h-9 px-3.5 bg-slate-900 dark:bg-[#1B2433] hover:bg-slate-800 dark:hover:bg-[#243044] border border-slate-300 dark:border-[#2B374B] text-white text-xs font-medium rounded-md transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+            >
+              <UserPlus className="w-3.5 h-3.5" />
+              <span>{creatingUser ? 'Adding...' : 'Add Account'}</span>
+            </button>
+          </form>
+
+          {userFeedback && (
+            <div
+              className={`p-3 rounded-md text-xs border ${
+                userFeedback.kind === 'ok'
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-400'
+                  : 'bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-400'
+              }`}
+            >
+              {userFeedback.text}
+            </div>
+          )}
+        </section>
+      )}
     </div>
   );
 };

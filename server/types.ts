@@ -251,10 +251,21 @@ export interface HostHealth {
   hostname: string;
 }
 
+export type UserRole = 'admin' | 'operator';
+
+export interface ConsoleUserAccount {
+  id: string;
+  username: string;
+  role: UserRole;
+  passwordHash: string; // "salt:scryptHex"
+  createdAt: string;
+}
+
 export interface AuthState {
   username: string;
   passwordHash: string | null; // "salt:scryptHex"
   createdAt: string | null;
+  users: ConsoleUserAccount[];
 }
 
 export interface OverWatchPersistedState {
