@@ -1,0 +1,28 @@
+[Unit]
+Description=OverWatch Ham Radio Node Discovery Beacon & Local Fleet Status
+Documentation=https://github.com/shawpbx/OverWatch-Radio-Console
+After=network-online.target asterisk.service docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=overwatch
+Group=overwatch
+SupplementaryGroups=asterisk docker
+WorkingDirectory=/opt/overwatch/app
+Environment=NODE_ENV=production
+Environment=BEACON_WEB_PORT=3099
+Environment=BEACON_UDP_PORT=49888
+Environment=BEACON_MULTICAST_GROUP=239.255.42.99
+# Set BEACON_USE_BROADCAST=true on networks where multicast routing is blocked
+Environment=BEACON_USE_BROADCAST=false
+ExecStart=/usr/bin/npx tsx /opt/overwatch/app/server/fleet/standaloneServer.ts
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/overwatch/app/data
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

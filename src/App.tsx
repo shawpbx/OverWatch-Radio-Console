@@ -14,6 +14,7 @@ import {
   Network,
   Power,
   Puzzle,
+  Radar,
   Radio,
   RadioTower,
   RotateCcw,
@@ -37,6 +38,7 @@ import { AslConnectionsPanel } from './components/AslConnectionsPanel';
 import { Sa818Panel } from './components/Sa818Panel';
 import { SimpleUsbTunePanel } from './components/SimpleUsbTunePanel';
 import { AboutCreditsView } from './components/AboutCreditsView';
+import { FleetStatusPage } from './components/FleetStatusPage';
 import type {
   AudioTarget,
   ConsoleNavId,
@@ -669,6 +671,20 @@ export default function App() {
                 </ul>
               )}
             </li>
+            <li>
+              <button
+                type="button"
+                onClick={() => selectNav('fleet')}
+                className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  activeNav === 'fleet'
+                    ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400 font-semibold'
+                    : 'text-slate-600 dark:text-[#9AA7B8] hover:text-slate-900 dark:hover:text-[#E6EDF3] hover:bg-slate-100 dark:hover:bg-[#161E2B]'
+                }`}
+              >
+                <Radar className="w-4 h-4 shrink-0" />
+                <span className="truncate">Local Fleet Status</span>
+              </button>
+            </li>
           </ul>
         </div>
 
@@ -927,6 +943,10 @@ export default function App() {
 
     if (activeNav === 'about') {
       return <AboutCreditsView isAdmin={isAdmin} />;
+    }
+
+    if (activeNav === 'fleet') {
+      return <FleetStatusPage />;
     }
 
     if (activeNav === 'plugin:diag-probe') {

@@ -252,6 +252,7 @@ export type ConsoleNavId =
   | 'systemd'
   | 'scheduler'
   | 'backup'
+  | 'fleet'
   | 'about'
   | `plugin:${string}`;
 
@@ -313,4 +314,92 @@ export interface PublicAsl3DashboardPayload {
     activeRxNodes: number;
   };
   nodes: PublicLocalNodeView[];
+}
+
+export interface FleetRfConfig {
+  rxFreqMhz: number | null;
+  txFreqMhz: number | null;
+  toneOrCc: string | null;
+}
+
+export interface FleetNodeBeacon {
+  instanceId: string;
+  nodeId: string;
+  dmrId?: string | null;
+  callsign: string;
+  hostname: string;
+  ipAddress: string;
+  software: string[];
+  rf: FleetRfConfig;
+  activeModes: string[];
+  ports: Record<string, number>;
+  webUiUrl: string;
+  siteNote?: string;
+  containerName?: string | null;
+  uptimeSec: number;
+  lastSeen: string;
+  isSelf?: boolean;
+  isSimulated?: boolean;
+  status?: 'active' | 'delayed' | 'stale';
+  ageSec?: number;
+}
+
+export interface FleetConflictAlert {
+  id: string;
+  severity: 'critical' | 'warning';
+  kind:
+    | 'host-port-collision'
+    | 'lan-gateway-port-overlap'
+    | 'rf-frequency-proximity'
+    | 'duplicate-node-id';
+  title: string;
+  message: string;
+  fixHint: string;
+  involvedInstanceIds: string[];
+  involvedLabels: string[];
+  port?: number;
+  frequencyMhz?: number;
+}
+
+export interface FleetOverrideConfig {
+  callsign?: string;
+  nodeId?: string;
+  dmrId?: string;
+  rxFreqMhz?: number | null;
+  txFreqMhz?: number | null;
+  toneOrCc?: string | null;
+  activeModes?: string[];
+  software?: string[];
+  ports?: Record<string, number>;
+  webUiUrl?: string;
+  siteNote?: string;
+  updatedAt?: string;
+}
+
+export interface FleetConfigSourceStatus {
+  path: string;
+  label: string;
+  found: boolean;
+  detail: string;
+}
+
+export interface FleetSnapshot {
+  generatedAt: string;
+  selfInstanceId: string;
+  localNode: FleetNodeBeacon;
+  nodes: FleetNodeBeacon[];
+  conflicts: FleetConflictAlert[];
+  transport: {
+    transport: 'multicast' | 'broadcast' | 'local-only';
+    multicastGroup: string;
+    udpPort: number;
+    intervalSec: number;
+    staleAfterSec: number;
+    expireAfterSec: number;
+    listening: boolean;
+    lastBroadcastAt: string | null;
+    lastError: string | null;
+  };
+  sources: FleetConfigSourceStatus[];
+  override: FleetOverrideConfig;
 }

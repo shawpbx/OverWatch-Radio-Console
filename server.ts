@@ -49,6 +49,7 @@ import {
 import { applyGitHubUpdate, getGitHubUpdateStatus } from './server/updater.ts';
 import { getPublicAsl3DashboardStatus } from './server/publicDashboard.ts';
 import { rebootHost, shutdownHost, stopAllManagedServices } from './server/systemControl.ts';
+import { fleetBeaconDaemon } from './server/fleet/beaconDaemon.ts';
 
 function getCurrentHealth() {
   const counts = systemdEngine.getRunningCounts();
@@ -71,6 +72,27 @@ async function startServer() {
   pluginRegistry.registerManifest(netBeaconPlugin);
   await pluginRegistry.bootEnabledPlugins();
   coreScheduler.start();
+
+  // 1b. Start Ham Radio Node Discovery Beacon & Local Fleet Status daemon
+  fleetBeaconDaemon.setFallbackProvider(() => {
+    const s = store.get();
+    const aslCfg = s.plugins.allstarlink3?.config as
+      | { nodes?: { nodeNumber: string; usrpPort?: number; channelDriver?: string }[] }
+      | undefined;
+    return {
+      callsign: s.station.callsign,
+      dmrId: s.station.dmrId,
+      aslNodes: Array.isArray(aslCfg?.nodes) ? aslCfg.nodes : [],
+      portLeases: portBroker.getLeases().map((l) => ({
+        label: l.label,
+        port: l.port,
+        protocol: l.protocol,
+        ownerPlugin: l.ownerPlugin,
+      })),
+      webPort: 3000,
+    };
+  });
+  await fleetBeaconDaemon.start();
 
   // 2. Live telemetry SSE push every 3s when clients are connected
   setInterval(() => {
@@ -662,6 +684,11 @@ async function startServer() {
   });
 
   app.use('/api/core', coreRouter);
+
+  // =========================================================================
+  // LOCAL FLEET DISCOVERY BEACON API & SSE STREAM (Fail-Closed Auth + CSRF)
+  // =========================================================================
+  app.use('/api/fleet', requireAdminAuth, requireCsrfProtection, fleetBeaconDaemon.createRouter());
 
   // =========================================================================
   // PLUGIN API ROUTES (Automatically Fail-Closed Auth + CSRF + Enabled Gate)
