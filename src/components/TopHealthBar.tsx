@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { LogOut, Menu, Moon, Sun } from 'lucide-react';
+import { ArrowUpCircle, LogOut, Menu, Moon, RefreshCw, Sun } from 'lucide-react';
 import type { HostHealth, StationIdentity, UserRole } from '../types';
 
 interface TopHealthBarProps {
@@ -9,6 +9,10 @@ interface TopHealthBarProps {
   username: string;
   role: UserRole;
   darkMode: boolean;
+  updateAvailable: boolean;
+  commitsBehind: number | null;
+  checkingUpdate: boolean;
+  onCheckUpdates: () => void;
   onToggleTheme: () => void;
   onOpenMobileNav: () => void;
   onJumpToPorts: () => void;
@@ -23,6 +27,10 @@ export const TopHealthBar: React.FC<TopHealthBarProps> = ({
   username,
   role,
   darkMode,
+  updateAvailable,
+  commitsBehind,
+  checkingUpdate,
+  onCheckUpdates,
   onToggleTheme,
   onOpenMobileNav,
   onJumpToPorts,
@@ -183,9 +191,9 @@ export const TopHealthBar: React.FC<TopHealthBarProps> = ({
         )}
       </div>
 
-      {/* Right: SSE Live Stream + Theme + Sign Out */}
-      <div className="flex items-center gap-3 shrink-0">
-        <div className="flex items-center gap-1.5 text-xs font-mono whitespace-nowrap">
+      {/* Right: SSE Live Stream + GitHub Update Check + Theme + Sign Out */}
+      <div className="flex items-center gap-2.5 shrink-0">
+        <div className="hidden xl:flex items-center gap-1.5 text-xs font-mono whitespace-nowrap">
           <span
             className={`w-1.5 h-1.5 rounded-full ${
               sseConnected ? 'bg-emerald-500' : 'bg-rose-500'
@@ -196,6 +204,37 @@ export const TopHealthBar: React.FC<TopHealthBarProps> = ({
             {sseConnected ? 'SSE Live' : 'Reconnecting'}
           </span>
         </div>
+
+        <button
+          type="button"
+          onClick={onCheckUpdates}
+          disabled={checkingUpdate}
+          title={
+            updateAvailable
+              ? `New update available on GitHub (${commitsBehind ? `${commitsBehind} commits behind` : 'main'})`
+              : 'Check GitHub (shawpbx/OverWatch-Radio-Console) for software updates'
+          }
+          className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
+            updateAvailable
+              ? 'border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
+              : 'border-slate-200 dark:border-[#1E2736] text-slate-600 dark:text-[#9AA7B8] hover:text-slate-900 dark:hover:text-white hover:bg-slate-50 dark:hover:bg-[#161E2B]'
+          }`}
+        >
+          {checkingUpdate ? (
+            <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+          ) : (
+            <ArrowUpCircle className="w-3.5 h-3.5 shrink-0" />
+          )}
+          <span>
+            {checkingUpdate
+              ? 'Checking...'
+              : updateAvailable
+              ? commitsBehind && commitsBehind > 0
+                ? `Update (${commitsBehind})`
+                : 'Update Available'
+              : 'Check Updates'}
+          </span>
+        </button>
 
         <button
           type="button"

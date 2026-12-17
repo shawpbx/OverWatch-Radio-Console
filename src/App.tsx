@@ -142,6 +142,12 @@ export default function App() {
   const [executingSystemAction, setExecutingSystemAction] = useState(false);
   const [systemBanner, setSystemBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
+  // GitHub Update check indicator state
+  const [updateAvailable, setUpdateAvailable] = useState(false);
+  const [commitsBehind, setCommitsBehind] = useState<number | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateRefreshToken, setUpdateRefreshToken] = useState(0);
+
   const initialNavResolvedRef = useRef(false);
 
   const userRole: UserRole = session?.role === 'operator' ? 'operator' : 'admin';
@@ -196,11 +202,40 @@ export default function App() {
   useEffect(() => {
     if (session?.authenticated) {
       void loadBootstrap();
+      // Quiet cached GitHub update check on login so the top bar reflects update availability
+      void apiRequest<{ updateAvailable?: boolean; commitsBehind?: number | null }>('/api/core/update/status')
+        .then((res) => {
+          setUpdateAvailable(Boolean(res.updateAvailable));
+          setCommitsBehind(typeof res.commitsBehind === 'number' ? res.commitsBehind : null);
+        })
+        .catch(() => {
+          // ignore network errors during background check
+        });
     } else {
       initialNavResolvedRef.current = false;
       setCorePlatformOpen(false);
+      setUpdateAvailable(false);
+      setCommitsBehind(null);
     }
   }, [session?.authenticated, loadBootstrap]);
+
+  const handleHeaderCheckUpdates = useCallback(async () => {
+    setCheckingUpdate(true);
+    setActiveNav('about');
+    setMobileNavOpen(false);
+    setUpdateRefreshToken((n) => n + 1);
+    try {
+      const res = await apiRequest<{ updateAvailable?: boolean; commitsBehind?: number | null }>(
+        '/api/core/update/status?refresh=1'
+      );
+      setUpdateAvailable(Boolean(res.updateAvailable));
+      setCommitsBehind(typeof res.commitsBehind === 'number' ? res.commitsBehind : null);
+    } catch {
+      // AboutCreditsView displays detailed error state
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, []);
 
   // Select default active radio view on initial load so Core Platform starts collapsed cleanly
   useEffect(() => {
@@ -942,7 +977,16 @@ export default function App() {
     }
 
     if (activeNav === 'about') {
-      return <AboutCreditsView isAdmin={isAdmin} />;
+      return (
+        <AboutCreditsView
+          isAdmin={isAdmin}
+          refreshToken={updateRefreshToken}
+          onUpdateStatusChange={(available, behind) => {
+            setUpdateAvailable(available);
+            setCommitsBehind(behind);
+          }}
+        />
+      );
     }
 
     if (activeNav === 'fleet') {
@@ -1108,6 +1152,10 @@ export default function App() {
           username={session.username || 'admin'}
           role={userRole}
           darkMode={darkMode}
+          updateAvailable={updateAvailable}
+          commitsBehind={commitsBehind}
+          checkingUpdate={checkingUpdate}
+          onCheckUpdates={() => void handleHeaderCheckUpdates()}
           onToggleTheme={() => setDarkMode((v) => !v)}
           onOpenMobileNav={() => setMobileNavOpen(true)}
           onJumpToPorts={() => selectNav('ports')}

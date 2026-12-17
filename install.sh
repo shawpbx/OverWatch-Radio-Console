@@ -23,6 +23,7 @@
 #   --with-caddy           Install and configure Caddy HTTPS reverse proxy
 #   --domain <host>        Public FQDN or LAN hostname for Caddy (default: LAN self-signed TLS)
 #   --enable-sudoers       Install scoped /etc/sudoers.d/overwatch for systemd/ASL3 control
+#   --check-update         Check GitHub (main) for newer commits without making changes
 #   --update               Pull latest code from GitHub, rebuild, and restart overwatch-console
 #   --skip-os-check        Bypass Debian 13 (Trixie) OS check
 #   --uninstall            Stop and remove OverWatch systemd service (preserves data backups)
@@ -47,6 +48,7 @@ WITH_ASL3=0
 WITH_CADDY=0
 CADDY_DOMAIN=""
 ENABLE_SUDOERS=0
+CHECK_UPDATE_ONLY=0
 UPDATE_ONLY=0
 POST_UPDATE_ONLY=0
 SKIP_OS_CHECK=0
@@ -123,6 +125,10 @@ parse_args() {
         ENABLE_SUDOERS=1
         shift
         ;;
+      --check-update)
+        CHECK_UPDATE_ONLY=1
+        shift
+        ;;
       --update)
         UPDATE_ONLY=1
         REPO_URL="${DEFAULT_REPO_URL}"
@@ -152,7 +158,7 @@ parse_args() {
 }
 
 validate_inputs() {
-  if [[ ${EUID} -ne 0 ]]; then
+  if [[ "${CHECK_UPDATE_ONLY}" -eq 0 && ${EUID} -ne 0 ]]; then
     log_err "This installer must be run as root (e.g., sudo bash install.sh)."
     exit 1
   fi
@@ -170,6 +176,11 @@ validate_inputs() {
 
   if [[ -n "${REPO_URL}" && ! "${REPO_URL}" =~ ^https://[A-Za-z0-9._/@:-]+$ ]]; then
     log_err "Invalid --repo-url (must be an https:// Git URL): ${REPO_URL}"
+    exit 1
+  fi
+
+  if [[ ! "${GIT_BRANCH}" =~ ^[A-Za-z0-9._/-]{1,80}$ ]] || [[ "${GIT_BRANCH}" == *".."* ]]; then
+    log_err "Invalid --branch name: ${GIT_BRANCH}"
     exit 1
   fi
 }
@@ -208,6 +219,59 @@ uninstall_overwatch() {
   log_ok "Service ${SERVICE_NAME} removed."
   log_warn "Application files and saved state in ${INSTALL_DIR} were preserved."
   log_info "To remove all files permanently, run: sudo rm -rf ${INSTALL_DIR}"
+  exit 0
+}
+
+check_github_updates() {
+  local app_dir="${INSTALL_DIR}/app"
+  local local_sha=""
+  if [[ -d "${app_dir}/.git" ]] && command -v git >/dev/null 2>&1; then
+    local_sha="$(git -C "${app_dir}" rev-parse HEAD 2>/dev/null || true)"
+  elif [[ -f "${app_dir}/.overwatch-commit" ]]; then
+    local_sha="$(tr -d '[:space:]' < "${app_dir}/.overwatch-commit" 2>/dev/null || true)"
+  elif [[ -d "${SCRIPT_DIR}/.git" ]] && command -v git >/dev/null 2>&1; then
+    local_sha="$(git -C "${SCRIPT_DIR}" rev-parse HEAD 2>/dev/null || true)"
+  fi
+
+  local api_url="https://api.github.com/repos/shawpbx/OverWatch-Radio-Console/commits/${GIT_BRANCH}"
+  log_info "Checking GitHub (${GIT_BRANCH}) for OverWatch Radio Console updates..."
+
+  local remote_info
+  if command -v curl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    remote_info="$(curl -fsSL -H 'Accept: application/vnd.github+json' -H 'User-Agent: OverWatchRadioConsole/1.0' "${api_url}" \
+      | python3 -c 'import json,sys; d=json.load(sys.stdin); sha=d.get("sha",""); msg=(d.get("commit",{}).get("message","") or "").splitlines()[0]; dt=d.get("commit",{}).get("author",{}).get("date",""); print(sha); print(dt); print(msg)' 2>/dev/null || true)"
+  fi
+
+  local remote_sha=""
+  local remote_date=""
+  local remote_msg=""
+  if [[ -n "${remote_info}" ]]; then
+    remote_sha="$(printf "%s\n" "${remote_info}" | sed -n '1p')"
+    remote_date="$(printf "%s\n" "${remote_info}" | sed -n '2p')"
+    remote_msg="$(printf "%s\n" "${remote_info}" | sed -n '3p')"
+  elif command -v git >/dev/null 2>&1; then
+    remote_sha="$(git ls-remote "${DEFAULT_REPO_URL}" "refs/heads/${GIT_BRANCH}" 2>/dev/null | awk '{print $1}' | head -n1)"
+  fi
+
+  if [[ -z "${remote_sha}" ]]; then
+    log_err "Unable to reach GitHub to check for updates."
+    exit 1
+  fi
+
+  echo "  Installed commit : ${local_sha:-untracked}"
+  echo "  GitHub (${GIT_BRANCH})     : ${remote_sha:0:7} (${remote_date:-latest})"
+  if [[ -n "${remote_msg}" ]]; then
+    echo "  Latest commit    : ${remote_msg}"
+  fi
+
+  if [[ -n "${local_sha}" && "${remote_sha}" == "${local_sha}"* ]]; then
+    log_ok "OverWatch Radio Console is up to date."
+    exit 0
+  fi
+
+  log_warn "An update is available on GitHub!"
+  log_info "Update in-place without reinstalling:"
+  echo "  sudo bash ${app_dir}/install.sh --update"
   exit 0
 }
 
@@ -896,6 +960,10 @@ print_summary() {
 main() {
   parse_args "$@"
   validate_inputs
+
+  if [[ "${CHECK_UPDATE_ONLY}" -eq 1 ]]; then
+    check_github_updates
+  fi
 
   if [[ "${UNINSTALL}" -eq 1 ]]; then
     uninstall_overwatch

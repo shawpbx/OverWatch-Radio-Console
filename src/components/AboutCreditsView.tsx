@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Copy,
   Download,
+  ExternalLink,
   GitBranch,
   Loader2,
   RefreshCw,
@@ -21,6 +22,15 @@ interface CoreDocsPayload {
   creditsText: string;
   installGuideText: string;
   installScriptText: string;
+}
+
+interface RecentGitHubCommit {
+  sha: string;
+  shortSha: string;
+  message: string;
+  author: string;
+  date: string;
+  url: string;
 }
 
 interface UpdateStepResult {
@@ -40,6 +50,11 @@ interface GitHubUpdateStatus {
   remoteMessage: string | null;
   remoteAuthor: string | null;
   remoteDate: string | null;
+  latestReleaseTag: string | null;
+  latestReleaseUrl: string | null;
+  commitsBehind: number | null;
+  recentCommits: RecentGitHubCommit[];
+  cliUpdateCommand: string;
   updateAvailable: boolean;
   upToDate: boolean;
   installMode: 'git-repo' | 'managed-app' | 'dev-preview';
@@ -47,6 +62,7 @@ interface GitHubUpdateStatus {
   runningUnderSystemd: boolean;
   updateInProgress: boolean;
   checkedAt: string;
+  cached?: boolean;
   error?: string;
 }
 
@@ -184,13 +200,45 @@ git clone https://github.com/shawpbx/OverWatch-Radio-Console.git
 cd OverWatch-Radio-Console
 sudo bash ./install.sh --with-asl3 --with-caddy`;
 
-const CLI_UPDATE_CMD = `sudo /opt/overwatch/app/install.sh --update`;
+const CLI_UPDATE_CMD = `sudo bash /opt/overwatch/app/install.sh --update`;
+const CLI_CHECK_CMD = `bash /opt/overwatch/app/install.sh --check-update`;
+const CLI_GIT_MANUAL_CMD = `cd /opt/overwatch/app
+git pull --ff-only origin main
+NODE_ENV=development npm install --include=dev --include=optional
+NODE_ENV=development npm run build
+sudo systemctl restart overwatch-console`;
+
+function getSafeGitHubUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    if (u.protocol === 'https:' && u.hostname === 'github.com') {
+      return u.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function formatCommitDate(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+}
 
 interface AboutCreditsViewProps {
   isAdmin?: boolean;
+  refreshToken?: number;
+  onUpdateStatusChange?: (available: boolean, commitsBehind: number | null) => void;
 }
 
-export const AboutCreditsView: React.FC<AboutCreditsViewProps> = ({ isAdmin = true }) => {
+export const AboutCreditsView: React.FC<AboutCreditsViewProps> = ({
+  isAdmin = true,
+  refreshToken = 0,
+  onUpdateStatusChange,
+}) => {
   const [tab, setTab] = useState<'install' | 'credits' | 'license'>('install');
   const [docs, setDocs] = useState<CoreDocsPayload | null>(null);
   const [updateStatus, setUpdateStatus] = useState<GitHubUpdateStatus | null>(null);
@@ -199,30 +247,50 @@ export const AboutCreditsView: React.FC<AboutCreditsViewProps> = ({ isAdmin = tr
   const [applyingUpdate, setApplyingUpdate] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [copiedItem, setCopiedItem] = useState<'cmd' | 'update-cmd' | 'script' | null>(null);
+  const [copiedItem, setCopiedItem] = useState<
+    'cmd' | 'update-cmd' | 'check-cmd' | 'git-manual' | 'script' | null
+  >(null);
 
-  const checkGitHubUpdate = useCallback(async () => {
-    setCheckingUpdate(true);
-    setError(null);
-    try {
-      const status = await apiRequest<GitHubUpdateStatus>('/api/core/update/status');
-      setUpdateStatus(status);
-      if (status.error) {
-        setError(`GitHub check warning: ${status.error}`);
+  const checkGitHubUpdate = useCallback(
+    async (forceRefresh = false) => {
+      setCheckingUpdate(true);
+      setError(null);
+      try {
+        const endpoint = forceRefresh
+          ? '/api/core/update/status?refresh=1'
+          : '/api/core/update/status';
+        const status = await apiRequest<GitHubUpdateStatus>(endpoint);
+        setUpdateStatus(status);
+        onUpdateStatusChange?.(status.updateAvailable, status.commitsBehind);
+        if (status.error) {
+          setError(`GitHub check warning: ${status.error}`);
+        } else if (forceRefresh) {
+          setNotice(
+            status.upToDate
+              ? `Checked GitHub (${status.branch}): you are running the latest commit (${status.remoteCommit?.slice(0, 7) || 'current'}).`
+              : `Checked GitHub (${status.branch}): newer commit ${status.remoteCommit?.slice(0, 7) || ''} is available${
+                  status.commitsBehind ? ` (${status.commitsBehind} commit${status.commitsBehind === 1 ? '' : 's'} behind)` : ''
+                }.`
+          );
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to check GitHub for updates.');
+      } finally {
+        setCheckingUpdate(false);
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to check GitHub for updates.');
-    } finally {
-      setCheckingUpdate(false);
-    }
-  }, []);
+    },
+    [onUpdateStatusChange]
+  );
 
   useEffect(() => {
     void apiRequest<CoreDocsPayload>('/api/core/docs')
       .then(setDocs)
       .catch((err) => setError(err instanceof Error ? err.message : 'Unable to load console documentation.'));
-    void checkGitHubUpdate();
-  }, [checkGitHubUpdate]);
+  }, []);
+
+  useEffect(() => {
+    void checkGitHubUpdate(refreshToken > 0);
+  }, [checkGitHubUpdate, refreshToken]);
 
   const waitForRestartAndReload = useCallback(async () => {
     // Give the backend 2.2s to trigger exit(1) and let systemd begin restarting
@@ -263,7 +331,7 @@ export const AboutCreditsView: React.FC<AboutCreditsViewProps> = ({ isAdmin = tr
           void waitForRestartAndReload();
         } else {
           setNotice(res.summary);
-          await checkGitHubUpdate();
+          await checkGitHubUpdate(true);
         }
       } else {
         setError(res.summary);
@@ -275,7 +343,10 @@ export const AboutCreditsView: React.FC<AboutCreditsViewProps> = ({ isAdmin = tr
     }
   };
 
-  const handleCopy = async (kind: 'cmd' | 'update-cmd' | 'script', text: string) => {
+  const handleCopy = async (
+    kind: 'cmd' | 'update-cmd' | 'check-cmd' | 'git-manual' | 'script',
+    text: string
+  ) => {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedItem(kind);
@@ -297,6 +368,9 @@ export const AboutCreditsView: React.FC<AboutCreditsViewProps> = ({ isAdmin = tr
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
   };
+
+  const safeRepoUrl = getSafeGitHubUrl(updateStatus?.repoUrl);
+  const safeReleaseUrl = getSafeGitHubUrl(updateStatus?.latestReleaseUrl);
 
   return (
     <div className="space-y-6 max-w-4xl">
@@ -368,29 +442,40 @@ export const AboutCreditsView: React.FC<AboutCreditsViewProps> = ({ isAdmin = tr
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-[#1E2736]">
               <div>
                 <h2 className="text-sm font-semibold text-slate-900 dark:text-[#E6EDF3] flex items-center gap-2">
-                  <GitBranch className="w-4 h-4 text-amber-500" />
-                  <span>GitHub Software Update (shawpbx/OverWatch-Radio-Console)</span>
+                  <GitBranch className="w-4 h-4 text-amber-500 shrink-0" />
+                  <span>GitHub Software Update</span>
+                  {safeRepoUrl && (
+                    <a
+                      href={safeRepoUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-xs font-mono font-normal text-cyan-600 dark:text-cyan-400 hover:underline inline-flex items-center gap-1"
+                    >
+                      <span>shawpbx/OverWatch-Radio-Console</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-[#8B98A9] mt-0.5">
-                  Checks <span className="font-mono">main</span> on GitHub and pulls, rebuilds, and restarts while preserving <span className="font-mono">.env</span> and <span className="font-mono">data/</span>.
+                  Checks <span className="font-mono">main</span> on GitHub and updates in place while preserving <span className="font-mono">.env</span>, <span className="font-mono">data/</span>, ASL3 configs, and Caddy.
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
                   disabled={checkingUpdate || applyingUpdate}
-                  onClick={() => void checkGitHubUpdate()}
-                  className="px-3 py-1.5 text-xs font-medium rounded border border-slate-200 dark:border-[#1E2736] text-slate-700 dark:text-[#C9D3DF] hover:bg-slate-50 dark:hover:bg-[#161D2A] disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
+                  onClick={() => void checkGitHubUpdate(true)}
+                  className="px-3 py-1.5 text-xs font-medium rounded border border-slate-200 dark:border-[#1E2736] text-slate-700 dark:text-[#C9D3DF] hover:bg-slate-50 dark:hover:bg-[#161D2A] disabled:opacity-50 flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
-                  <span>Check GitHub</span>
+                  <span>{checkingUpdate ? 'Checking...' : 'Check for Updates'}</span>
                 </button>
                 {isAdmin && (
                   <button
                     type="button"
                     disabled={applyingUpdate || checkingUpdate || !updateStatus?.canSelfUpdate}
                     onClick={() => void handleApplyGitHubUpdate()}
-                    className="px-3.5 py-1.5 text-xs font-semibold rounded bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 flex items-center gap-1.5 cursor-pointer"
+                    className="px-3.5 py-1.5 text-xs font-semibold rounded bg-amber-500 hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                   >
                     {applyingUpdate ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -404,7 +489,7 @@ export const AboutCreditsView: React.FC<AboutCreditsViewProps> = ({ isAdmin = tr
             </div>
 
             {updateStatus && (
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs font-mono">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs font-mono tabular-nums">
                 <div className="p-3 rounded-md border border-slate-200 dark:border-[#1E2736] bg-slate-50 dark:bg-[#0B0F17]">
                   <div className="text-[11px] text-slate-500 dark:text-[#7B8899]">Installed Build</div>
                   <div className="mt-1 font-semibold text-slate-900 dark:text-[#E6EDF3]">
@@ -417,17 +502,30 @@ export const AboutCreditsView: React.FC<AboutCreditsViewProps> = ({ isAdmin = tr
                 </div>
 
                 <div className="p-3 rounded-md border border-slate-200 dark:border-[#1E2736] bg-slate-50 dark:bg-[#0B0F17]">
-                  <div className="text-[11px] text-slate-500 dark:text-[#7B8899]">Latest on GitHub (main)</div>
+                  <div className="text-[11px] text-slate-500 dark:text-[#7B8899] flex items-center justify-between gap-2">
+                    <span>Latest on GitHub ({updateStatus.branch})</span>
+                    {updateStatus.latestReleaseTag && safeReleaseUrl && (
+                      <a
+                        href={safeReleaseUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-cyan-600 dark:text-cyan-400 hover:underline"
+                      >
+                        {updateStatus.latestReleaseTag}
+                      </a>
+                    )}
+                  </div>
                   <div className="mt-1 font-semibold text-slate-900 dark:text-[#E6EDF3]">
                     {updateStatus.remoteCommit ? updateStatus.remoteCommit.slice(0, 7) : 'Unavailable'}
+                    {updateStatus.remoteDate ? ` · ${formatCommitDate(updateStatus.remoteDate)}` : ''}
                   </div>
                   <div className="mt-0.5 text-[11px] text-slate-500 dark:text-[#8B98A9] truncate">
-                    {updateStatus.remoteMessage || 'Click Check GitHub'}
+                    {updateStatus.remoteMessage || 'Click Check for Updates'}
                   </div>
                 </div>
 
                 <div className="p-3 rounded-md border border-slate-200 dark:border-[#1E2736] bg-slate-50 dark:bg-[#0B0F17]">
-                  <div className="text-[11px] text-slate-500 dark:text-[#7B8899]">Status</div>
+                  <div className="text-[11px] text-slate-500 dark:text-[#7B8899]">Update Status</div>
                   <div
                     className={`mt-1 font-semibold ${
                       updateStatus.upToDate
@@ -440,7 +538,9 @@ export const AboutCreditsView: React.FC<AboutCreditsViewProps> = ({ isAdmin = tr
                     {updateStatus.upToDate
                       ? 'Up to date'
                       : updateStatus.updateAvailable
-                      ? 'Update available'
+                      ? updateStatus.commitsBehind && updateStatus.commitsBehind > 0
+                        ? `Update available (${updateStatus.commitsBehind} behind)`
+                        : 'Update available'
                       : 'Check required'}
                   </div>
                   <div className="mt-0.5 text-[11px] text-slate-500 dark:text-[#8B98A9]">
@@ -454,24 +554,134 @@ export const AboutCreditsView: React.FC<AboutCreditsViewProps> = ({ isAdmin = tr
               </div>
             )}
 
-            {/* CLI Update One-Liner */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-md bg-[#090C11] border border-[#1E2736]">
-              <div className="font-mono text-xs text-cyan-300 overflow-x-auto">
-                <span className="text-slate-500 select-none">CLI Update: </span>
-                {CLI_UPDATE_CMD}
+            {/* Recent Commits on GitHub main */}
+            {updateStatus && updateStatus.recentCommits.length > 0 && (
+              <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-[#1E2736]">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-700 dark:text-slate-300">
+                    Recent Commits on GitHub ({updateStatus.branch})
+                  </span>
+                  <span className="font-mono text-[11px] text-slate-500 dark:text-[#7B8899]">
+                    Checked {new Date(updateStatus.checkedAt).toLocaleTimeString()}
+                  </span>
+                </div>
+                <div className="divide-y divide-slate-200 dark:divide-[#1A2230] border border-slate-200 dark:border-[#1E2736] rounded-md overflow-hidden">
+                  {updateStatus.recentCommits.map((commit) => {
+                    const commitUrl = getSafeGitHubUrl(commit.url);
+                    const isInstalled = Boolean(
+                      updateStatus.localCommit &&
+                        (commit.sha === updateStatus.localCommit ||
+                          commit.sha.startsWith(updateStatus.localCommit) ||
+                          updateStatus.localCommit.startsWith(commit.sha))
+                    );
+                    return (
+                      <div
+                        key={commit.sha}
+                        className="px-3 py-2 bg-slate-50/70 dark:bg-[#0B0F17] flex items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          {commitUrl ? (
+                            <a
+                              href={commitUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-mono text-cyan-600 dark:text-cyan-400 hover:underline shrink-0"
+                            >
+                              {commit.shortSha}
+                            </a>
+                          ) : (
+                            <span className="font-mono text-slate-500 shrink-0">{commit.shortSha}</span>
+                          )}
+                          <span className="text-slate-800 dark:text-[#D5DEE9] truncate">
+                            {commit.message}
+                          </span>
+                          {isInstalled && (
+                            <span className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400 shrink-0">
+                              (installed)
+                            </span>
+                          )}
+                        </div>
+                        <span className="font-mono text-[11px] text-slate-500 dark:text-[#7B8899] whitespace-nowrap shrink-0">
+                          {commit.author} · {formatCommitDate(commit.date)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
-              <button
-                type="button"
-                onClick={() => void handleCopy('update-cmd', CLI_UPDATE_CMD)}
-                className="px-2.5 py-1 text-xs font-medium rounded border border-[#243044] text-slate-200 hover:bg-[#161E2B] flex items-center gap-1.5 shrink-0 cursor-pointer"
-              >
-                {copiedItem === 'update-cmd' ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-400" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" />
-                )}
-                <span>{copiedItem === 'update-cmd' ? 'Copied' : 'Copy CLI'}</span>
-              </button>
+            )}
+
+            {/* Command-Line Update (Without Reinstalling) */}
+            <div className="space-y-2.5 pt-2 border-t border-slate-200 dark:border-[#1E2736]">
+              <div>
+                <div className="text-xs font-semibold text-slate-800 dark:text-[#E6EDF3]">
+                  Update from Command Line (Without Reinstalling)
+                </div>
+                <p className="text-xs text-slate-500 dark:text-[#8B98A9] mt-0.5">
+                  Pulls the latest GitHub code, rebuilds the UI, and restarts <span className="font-mono">overwatch-console.service</span> without touching <span className="font-mono">/opt/overwatch/data</span>, <span className="font-mono">.env</span>, ASL3, or Caddy.
+                </p>
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-md bg-[#090C11] border border-[#1E2736]">
+                <div className="font-mono text-xs text-cyan-300 overflow-x-auto">
+                  <span className="text-slate-500 select-none">In-Place Update: </span>
+                  {CLI_UPDATE_CMD}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleCopy('update-cmd', CLI_UPDATE_CMD)}
+                  className="px-2.5 py-1 text-xs font-medium rounded border border-[#243044] text-slate-200 hover:bg-[#161E2B] flex items-center gap-1.5 shrink-0 whitespace-nowrap cursor-pointer"
+                >
+                  {copiedItem === 'update-cmd' ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>{copiedItem === 'update-cmd' ? 'Copied' : 'Copy Update'}</span>
+                </button>
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-md bg-[#090C11] border border-[#1E2736]">
+                <div className="font-mono text-xs text-slate-300 overflow-x-auto">
+                  <span className="text-slate-500 select-none">Check Only (No Changes): </span>
+                  {CLI_CHECK_CMD}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleCopy('check-cmd', CLI_CHECK_CMD)}
+                  className="px-2.5 py-1 text-xs font-medium rounded border border-[#243044] text-slate-200 hover:bg-[#161E2B] flex items-center gap-1.5 shrink-0 whitespace-nowrap cursor-pointer"
+                >
+                  {copiedItem === 'check-cmd' ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>{copiedItem === 'check-cmd' ? 'Copied' : 'Copy Check'}</span>
+                </button>
+              </div>
+
+              <details className="text-xs text-slate-600 dark:text-[#8B98A9]">
+                <summary className="cursor-pointer hover:text-slate-900 dark:hover:text-[#E6EDF3] font-medium">
+                  Running directly from a manual Git clone instead of install.sh?
+                </summary>
+                <div className="mt-2 relative">
+                  <pre className="bg-[#090C11] border border-[#1E2736] text-slate-300 font-mono text-xs p-3 rounded-md overflow-x-auto leading-relaxed">
+                    {CLI_GIT_MANUAL_CMD}
+                  </pre>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy('git-manual', CLI_GIT_MANUAL_CMD)}
+                    className="absolute top-2 right-2 px-2 py-1 text-[11px] font-medium rounded border border-[#243044] bg-[#0D1117] text-slate-200 hover:bg-[#161E2B] flex items-center gap-1 cursor-pointer"
+                  >
+                    {copiedItem === 'git-manual' ? (
+                      <Check className="w-3 h-3 text-emerald-400" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    <span>{copiedItem === 'git-manual' ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+              </details>
             </div>
 
             {updateResult && updateResult.steps.length > 0 && (

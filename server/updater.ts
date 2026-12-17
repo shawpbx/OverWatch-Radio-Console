@@ -13,7 +13,21 @@ export const GITHUB_REPO_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO
 export const GITHUB_CLONE_URL = `${GITHUB_REPO_URL}.git`;
 const GITHUB_API_COMMIT_URL = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/commits/${GITHUB_BRANCH}`;
 
+const GITHUB_API_COMMITS_URL = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/commits?sha=${GITHUB_BRANCH}&per_page=5`;
+const GITHUB_API_LATEST_RELEASE_URL = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases/latest`;
+
 const COMMIT_MARKER_FILE = '.overwatch-commit';
+const STATUS_CACHE_TTL_MS = 5 * 60 * 1000;
+const CLI_UPDATE_COMMAND = 'sudo bash /opt/overwatch/app/install.sh --update';
+
+export interface RecentGitHubCommit {
+  sha: string;
+  shortSha: string;
+  message: string;
+  author: string;
+  date: string;
+  url: string;
+}
 
 export interface UpdateStepResult {
   id: string;
@@ -32,6 +46,11 @@ export interface GitHubUpdateStatus {
   remoteMessage: string | null;
   remoteAuthor: string | null;
   remoteDate: string | null;
+  latestReleaseTag: string | null;
+  latestReleaseUrl: string | null;
+  commitsBehind: number | null;
+  recentCommits: RecentGitHubCommit[];
+  cliUpdateCommand: string;
   updateAvailable: boolean;
   upToDate: boolean;
   installMode: 'git-repo' | 'managed-app' | 'dev-preview';
@@ -39,6 +58,7 @@ export interface GitHubUpdateStatus {
   runningUnderSystemd: boolean;
   updateInProgress: boolean;
   checkedAt: string;
+  cached?: boolean;
   error?: string;
 }
 
@@ -54,6 +74,20 @@ export interface GitHubUpdateApplyResult {
 }
 
 let updateInProgress = false;
+let cachedStatus: { status: GitHubUpdateStatus; expiresAt: number } | null = null;
+
+function sanitizeGitHubUrl(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol === 'https:' && u.hostname === 'github.com') {
+      return u.toString();
+    }
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
 
 async function runFixed(
   cmd: string,
@@ -149,16 +183,11 @@ function writeLocalCommitMarker(cwd: string, sha: string | null): void {
   }
 }
 
-async function fetchLatestGitHubCommit(): Promise<{
-  sha: string;
-  message: string;
-  author: string;
-  date: string;
-}> {
+async function fetchGitHubJson<T>(url: string, timeoutMs = 6000): Promise<{ ok: boolean; status: number; data: T | null }> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const resp = await fetch(GITHUB_API_COMMIT_URL, {
+    const resp = await fetch(url, {
       headers: {
         'User-Agent': 'OverWatchRadioConsole/1.0',
         Accept: 'application/vnd.github+json',
@@ -166,31 +195,134 @@ async function fetchLatestGitHubCommit(): Promise<{
       signal: controller.signal,
     });
     if (!resp.ok) {
-      throw new Error(`GitHub API returned HTTP ${resp.status}`);
+      return { ok: false, status: resp.status, data: null };
     }
-    const json = (await resp.json()) as {
-      sha?: string;
-      commit?: {
-        message?: string;
-        author?: { name?: string; date?: string };
-      };
-    };
-    if (!json.sha || !/^[0-9a-f]{7,40}$/i.test(json.sha)) {
-      throw new Error('GitHub API response did not contain a valid commit SHA.');
-    }
-    const firstLine = String(json.commit?.message || 'Latest commit on main').split('\n')[0].trim();
-    return {
-      sha: json.sha.toLowerCase(),
-      message: firstLine.slice(0, 140),
-      author: String(json.commit?.author?.name || GITHUB_OWNER).slice(0, 64),
-      date: String(json.commit?.author?.date || new Date().toISOString()),
-    };
+    const data = (await resp.json()) as T;
+    return { ok: true, status: resp.status, data };
   } finally {
     clearTimeout(timer);
   }
 }
 
-export async function getGitHubUpdateStatus(): Promise<GitHubUpdateStatus> {
+async function fetchLatestGitHubMetadata(localCommit: string | null): Promise<{
+  latest: RecentGitHubCommit;
+  recentCommits: RecentGitHubCommit[];
+  latestReleaseTag: string | null;
+  latestReleaseUrl: string | null;
+  commitsBehind: number | null;
+}> {
+  const [commitsResp, releaseResp] = await Promise.all([
+    fetchGitHubJson<
+      Array<{
+        sha?: string;
+        html_url?: string;
+        commit?: {
+          message?: string;
+          author?: { name?: string; date?: string };
+        };
+      }>
+    >(GITHUB_API_COMMITS_URL),
+    fetchGitHubJson<{ tag_name?: string; html_url?: string }>(GITHUB_API_LATEST_RELEASE_URL).catch(() => ({
+      ok: false,
+      status: 0,
+      data: null,
+    })),
+  ]);
+
+  if (!commitsResp.ok || !Array.isArray(commitsResp.data) || commitsResp.data.length === 0) {
+    // Fallback to single commit endpoint
+    const single = await fetchGitHubJson<{
+      sha?: string;
+      html_url?: string;
+      commit?: { message?: string; author?: { name?: string; date?: string } };
+    }>(GITHUB_API_COMMIT_URL);
+    if (!single.ok || !single.data?.sha || !/^[0-9a-f]{7,40}$/i.test(single.data.sha)) {
+      throw new Error(`GitHub API returned HTTP ${commitsResp.status || single.status || 'network error'}`);
+    }
+    const sha = single.data.sha.toLowerCase();
+    const fallbackCommit: RecentGitHubCommit = {
+      sha,
+      shortSha: sha.slice(0, 7),
+      message: String(single.data.commit?.message || 'Latest commit on main').split('\n')[0].trim().slice(0, 140),
+      author: String(single.data.commit?.author?.name || GITHUB_OWNER).slice(0, 64),
+      date: String(single.data.commit?.author?.date || new Date().toISOString()),
+      url: sanitizeGitHubUrl(single.data.html_url, `${GITHUB_REPO_URL}/commit/${sha}`),
+    };
+    return {
+      latest: fallbackCommit,
+      recentCommits: [fallbackCommit],
+      latestReleaseTag: null,
+      latestReleaseUrl: null,
+      commitsBehind: null,
+    };
+  }
+
+  const recentCommits: RecentGitHubCommit[] = [];
+  for (const item of commitsResp.data) {
+    if (!item?.sha || !/^[0-9a-f]{7,40}$/i.test(item.sha)) continue;
+    const sha = item.sha.toLowerCase();
+    recentCommits.push({
+      sha,
+      shortSha: sha.slice(0, 7),
+      message: String(item.commit?.message || 'Commit on main').split('\n')[0].trim().slice(0, 140),
+      author: String(item.commit?.author?.name || GITHUB_OWNER).slice(0, 64),
+      date: String(item.commit?.author?.date || new Date().toISOString()),
+      url: sanitizeGitHubUrl(item.html_url, `${GITHUB_REPO_URL}/commit/${sha}`),
+    });
+  }
+
+  if (recentCommits.length === 0) {
+    throw new Error('GitHub API response did not contain valid commit metadata.');
+  }
+
+  const latest = recentCommits[0];
+  let commitsBehind: number | null = null;
+
+  if (localCommit && /^[0-9a-f]{7,40}$/i.test(localCommit)) {
+    const matchIdx = recentCommits.findIndex(
+      (c) => c.sha === localCommit || c.sha.startsWith(localCommit) || localCommit.startsWith(c.sha)
+    );
+    if (matchIdx >= 0) {
+      commitsBehind = matchIdx;
+    } else {
+      // Query GitHub compare endpoint with strictly validated hex SHA
+      const compareUrl = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/compare/${encodeURIComponent(
+        localCommit
+      )}...${GITHUB_BRANCH}`;
+      const cmp = await fetchGitHubJson<{ ahead_by?: number }>(compareUrl, 5000).catch(() => ({
+        ok: false,
+        status: 0,
+        data: null,
+      }));
+      if (cmp.ok && typeof cmp.data?.ahead_by === 'number' && Number.isFinite(cmp.data.ahead_by)) {
+        commitsBehind = Math.max(0, Math.floor(cmp.data.ahead_by));
+      }
+    }
+  }
+
+  const latestReleaseTag =
+    releaseResp.ok && typeof releaseResp.data?.tag_name === 'string' && releaseResp.data.tag_name.trim()
+      ? releaseResp.data.tag_name.trim().slice(0, 40)
+      : null;
+  const latestReleaseUrl =
+    latestReleaseTag && releaseResp.data?.html_url
+      ? sanitizeGitHubUrl(releaseResp.data.html_url, `${GITHUB_REPO_URL}/releases`)
+      : null;
+
+  return {
+    latest,
+    recentCommits,
+    latestReleaseTag,
+    latestReleaseUrl,
+    commitsBehind,
+  };
+}
+
+export async function getGitHubUpdateStatus(forceRefresh = false): Promise<GitHubUpdateStatus> {
+  if (!forceRefresh && cachedStatus && Date.now() < cachedStatus.expiresAt && !updateInProgress) {
+    return { ...cachedStatus.status, updateInProgress, cached: true };
+  }
+
   const cwd = process.cwd();
   const [installMode, localCommit] = await Promise.all([
     detectInstallMode(cwd),
@@ -201,23 +333,29 @@ export async function getGitHubUpdateStatus(): Promise<GitHubUpdateStatus> {
   const canSelfUpdate = installMode === 'git-repo' || installMode === 'managed-app';
 
   try {
-    const remote = await fetchLatestGitHubCommit();
+    const meta = await fetchLatestGitHubMetadata(localCommit);
     const upToDate = Boolean(
       localCommit &&
-        (remote.sha === localCommit ||
-          remote.sha.startsWith(localCommit) ||
-          localCommit.startsWith(remote.sha))
+        (meta.latest.sha === localCommit ||
+          meta.latest.sha.startsWith(localCommit) ||
+          localCommit.startsWith(meta.latest.sha) ||
+          meta.commitsBehind === 0)
     );
 
-    return {
+    const status: GitHubUpdateStatus = {
       repoUrl: GITHUB_REPO_URL,
       branch: GITHUB_BRANCH,
       localVersion,
       localCommit,
-      remoteCommit: remote.sha,
-      remoteMessage: remote.message,
-      remoteAuthor: remote.author,
-      remoteDate: remote.date,
+      remoteCommit: meta.latest.sha,
+      remoteMessage: meta.latest.message,
+      remoteAuthor: meta.latest.author,
+      remoteDate: meta.latest.date,
+      latestReleaseTag: meta.latestReleaseTag,
+      latestReleaseUrl: meta.latestReleaseUrl,
+      commitsBehind: upToDate ? 0 : meta.commitsBehind,
+      recentCommits: meta.recentCommits,
+      cliUpdateCommand: CLI_UPDATE_COMMAND,
       updateAvailable: !upToDate,
       upToDate,
       installMode,
@@ -225,7 +363,14 @@ export async function getGitHubUpdateStatus(): Promise<GitHubUpdateStatus> {
       runningUnderSystemd,
       updateInProgress,
       checkedAt: new Date().toISOString(),
+      cached: false,
     };
+
+    cachedStatus = {
+      status,
+      expiresAt: Date.now() + STATUS_CACHE_TTL_MS,
+    };
+    return status;
   } catch (err) {
     return {
       repoUrl: GITHUB_REPO_URL,
@@ -236,6 +381,11 @@ export async function getGitHubUpdateStatus(): Promise<GitHubUpdateStatus> {
       remoteMessage: null,
       remoteAuthor: null,
       remoteDate: null,
+      latestReleaseTag: null,
+      latestReleaseUrl: null,
+      commitsBehind: null,
+      recentCommits: [],
+      cliUpdateCommand: CLI_UPDATE_COMMAND,
       updateAvailable: false,
       upToDate: false,
       installMode,
@@ -243,6 +393,7 @@ export async function getGitHubUpdateStatus(): Promise<GitHubUpdateStatus> {
       runningUnderSystemd,
       updateInProgress,
       checkedAt: new Date().toISOString(),
+      cached: false,
       error: err instanceof Error ? err.message : 'Unable to reach GitHub API.',
     };
   }
@@ -559,6 +710,7 @@ export async function applyGitHubUpdate(): Promise<GitHubUpdateApplyResult> {
     };
   } finally {
     updateInProgress = false;
+    cachedStatus = null;
     if (tmpCloneDir) {
       try {
         fs.rmSync(tmpCloneDir, { recursive: true, force: true });

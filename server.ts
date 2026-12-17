@@ -666,8 +666,9 @@ async function startServer() {
   });
 
   // GitHub Update Checker & Self-Updater (Fail-Closed Auth + CSRF + Admin RBAC for apply)
-  coreRouter.get('/update/status', async (_req, res) => {
-    const status = await getGitHubUpdateStatus();
+  coreRouter.get('/update/status', async (req, res) => {
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const status = await getGitHubUpdateStatus(forceRefresh);
     res.json(status);
   });
 

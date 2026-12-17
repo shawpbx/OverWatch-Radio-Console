@@ -69,6 +69,7 @@ sudo ./install.sh --with-asl3 --with-caddy
 | `--with-caddy` | Installs Caddy and configures an HTTPS reverse proxy on port `443` → `127.0.0.1:3000`. |
 | `--domain <fqdn>` | Enables Caddy with automatic Let's Encrypt HTTPS for the specified hostname. |
 | `--enable-sudoers` | Installs a scoped `/etc/sudoers.d/overwatch` policy allowing the `overwatch` user to control `overwatch-*` / `asterisk` units and run `asl3-update-nodelist`. |
+| `--check-update` | Checks GitHub (`shawpbx/OverWatch-Radio-Console`) for newer commits without modifying any files or restarting services. |
 | `--update` | Pulls the latest code directly from GitHub (`shawpbx/OverWatch-Radio-Console`), rebuilds `/opt/overwatch/app`, preserves `.env` and `data/`, and restarts `overwatch-console.service`. |
 | `--install-dir <path>` | Custom installation root (default: `/opt/overwatch`). |
 | `--source-dir <path>` | Source directory containing `package.json` and `server.ts` (default: directory of `install.sh`). |
@@ -146,12 +147,18 @@ sudo journalctl -u overwatch-console -f
 
 All update methods automatically preserve your `/opt/overwatch/.env`, `/opt/overwatch/data` (admin credentials, Station Identity, Port Broker leases, and ASL3 nodes), and Caddy HTTPS configuration.
 
-#### Option 1 — One-Command Direct Update (Recommended)
+#### Option 1 — One-Command Direct Update (No Reinstall — Recommended)
 
-Pulls the latest `main` branch straight from `https://github.com/shawpbx/OverWatch-Radio-Console.git`, rebuilds the WebUI, and restarts `overwatch-console.service`:
+Check whether a newer GitHub commit is available (read-only):
 
 ```bash
-sudo /opt/overwatch/app/install.sh --update
+bash /opt/overwatch/app/install.sh --check-update
+```
+
+Pull the latest `main` branch straight from `https://github.com/shawpbx/OverWatch-Radio-Console.git`, rebuild the WebUI, and restart `overwatch-console.service` without reinstalling OS packages or touching `.env`, `data/`, ASL3, or Caddy:
+
+```bash
+sudo bash /opt/overwatch/app/install.sh --update
 ```
 
 #### Option 2 — Update via Your Local Git Clone
@@ -176,8 +183,8 @@ sudo bash ./install.sh --update
 
 #### Option 3 — Update from the Web Console
 
-1. Open **Install, Updates & Credits** in the bottom of the left sidebar (or click the **Update** button in the sidebar footer).
-2. Click **Check GitHub** to compare your installed commit with the latest commit on `shawpbx/OverWatch-Radio-Console`.
+1. Click **Check Updates** in the top header bar (or **Update & GPLv3** in the bottom of the left sidebar).
+2. Review the latest GitHub commit summary and recent commit history on `shawpbx/OverWatch-Radio-Console`.
 3. Click **Update from GitHub** to pull, build, and automatically restart `overwatch-console.service`.
 
 #### Verify the Update
