@@ -58,6 +58,8 @@ interface Asl3NodeEntry {
   telemetryMode: 'full' | 'timed' | 'minimal';
   allowConnections: boolean;
   startupMacro: string;
+  hangtime?: number | null;
+  althangtime?: number | null;
   usrpPort: number | null;
   simpleUsb: SimpleUsbSettings;
   hasRegistrationPassword?: boolean;
@@ -437,6 +439,8 @@ export const AllStarLink3Panel: React.FC<{
       telemetryMode: 'timed',
       allowConnections: true,
       startupMacro: '',
+      hangtime: 100,
+      althangtime: 100,
       usrpPort: null,
       simpleUsb: makeBlankSimpleUsb(data.presets.cm108, 'cm108'),
       hasRegistrationPassword: false,
@@ -1286,6 +1290,64 @@ export const AllStarLink3Panel: React.FC<{
                     className="w-full h-10 px-3 text-sm font-mono tabular-nums bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
                   />
                 </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Hang Time (<span className="font-mono">hangtime =</span>)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={60000}
+                  step={1}
+                  value={draft.hangtime ?? ''}
+                  onChange={(e) => {
+                    const raw = e.target.value.trim();
+                    if (raw === '') {
+                      setDraft({ ...draft, hangtime: null });
+                      return;
+                    }
+                    const parsed = Number.parseInt(raw, 10);
+                    if (!Number.isNaN(parsed)) {
+                      setDraft({ ...draft, hangtime: parsed });
+                    }
+                  }}
+                  placeholder="e.g. 100 (ms)"
+                  className="w-full h-10 px-3 text-sm font-mono tabular-nums bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
+                />
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-[#7B8899]">
+                  Squelch tail hang time in milliseconds (0–60000; typical 100 simplex / 1000 repeater). Leave blank to omit.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Alternate Hang Time (<span className="font-mono">althangtime =</span>)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={60000}
+                  step={1}
+                  value={draft.althangtime ?? ''}
+                  onChange={(e) => {
+                    const raw = e.target.value.trim();
+                    if (raw === '') {
+                      setDraft({ ...draft, althangtime: null });
+                      return;
+                    }
+                    const parsed = Number.parseInt(raw, 10);
+                    if (!Number.isNaN(parsed)) {
+                      setDraft({ ...draft, althangtime: parsed });
+                    }
+                  }}
+                  placeholder="e.g. 100 or 4000 (ms)"
+                  className="w-full h-10 px-3 text-sm font-mono tabular-nums bg-slate-50 dark:bg-[#090C11] border border-slate-300 dark:border-[#243044] rounded-md"
+                />
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-[#7B8899]">
+                  Alternate hang time in milliseconds (0–60000; used when longer tail is triggered). Leave blank to omit.
+                </p>
               </div>
             </div>
 

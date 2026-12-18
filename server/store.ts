@@ -122,6 +122,8 @@ export function createDefaultState(): OverWatchPersistedState {
               telemetryMode: 'timed',
               allowConnections: true,
               startupMacro: '',
+              hangtime: 100,
+              althangtime: 100,
               usrpPort: 50001,
               simpleUsb: {
                 preset: 'cm108',

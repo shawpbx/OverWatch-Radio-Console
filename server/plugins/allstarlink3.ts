@@ -99,6 +99,8 @@ export interface Asl3NodeEntry {
   telemetryMode: 'full' | 'timed' | 'minimal';
   allowConnections: boolean;
   startupMacro: string;
+  hangtime?: number | null;
+  althangtime?: number | null;
   usrpPort: number | null;
   simpleUsb: SimpleUsbSettings;
   registrationPassword?: string;
@@ -234,6 +236,8 @@ function getDefaultPluginConfig(): Asl3PluginConfig {
         telemetryMode: 'timed',
         allowConnections: true,
         startupMacro: '',
+        hangtime: 100,
+        althangtime: 100,
         usrpPort: 50001,
         simpleUsb: createDefaultSimpleUsb('cm108', ''),
         registrationVerified: true,
@@ -296,6 +300,35 @@ function normalizeDriver(val: unknown): Asl3ChannelDriver {
   return 'USRP';
 }
 
+function sanitizeStoredHangtime(val: unknown): number | null {
+  if (val === undefined || val === null || val === '') return null;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return null;
+  const rounded = Math.round(n);
+  if (rounded < 0 || rounded > 60000) return null;
+  return rounded;
+}
+
+function parseHangtimeInput(
+  val: unknown,
+  fieldName: 'hangtime' | 'althangtime'
+): { ok: true; value: number | null } | { ok: false; error: string } {
+  if (val === undefined || val === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof val === 'string' && val.trim() === '') {
+    return { ok: true, value: null };
+  }
+  const n = Number(val);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0 || n > 60000) {
+    return {
+      ok: false,
+      error: `${fieldName} must be a whole number between 0 and 60000 milliseconds.`,
+    };
+  }
+  return { ok: true, value: n };
+}
+
 function readPluginConfig(ctx: PluginRuntimeContext): Asl3PluginConfig {
   const raw = ctx.getConfig();
   const def = getDefaultPluginConfig();
@@ -329,6 +362,8 @@ function readPluginConfig(ctx: PluginRuntimeContext): Asl3PluginConfig {
           : 'timed',
       allowConnections: typeof raw.allowConnections === 'boolean' ? raw.allowConnections : true,
       startupMacro: typeof raw.startupMacro === 'string' ? raw.startupMacro : '',
+      hangtime: sanitizeStoredHangtime(raw.hangtime),
+      althangtime: sanitizeStoredHangtime(raw.althangtime),
       usrpPort: 50001,
       simpleUsb: createDefaultSimpleUsb('cm108', ''),
     };
@@ -361,6 +396,8 @@ function readPluginConfig(ctx: PluginRuntimeContext): Asl3PluginConfig {
           : 'timed',
       allowConnections: typeof n.allowConnections === 'boolean' ? n.allowConnections : true,
       startupMacro: typeof n.startupMacro === 'string' ? n.startupMacro.trim().slice(0, 64) : '',
+      hangtime: sanitizeStoredHangtime(n.hangtime),
+      althangtime: sanitizeStoredHangtime(n.althangtime),
       usrpPort: typeof n.usrpPort === 'number' ? n.usrpPort : null,
       simpleUsb: sanitizeSimpleUsb(n.simpleUsb),
       registrationPassword:
@@ -1573,6 +1610,18 @@ export function renderRptNodeStanzaLines(
     `accountcode = RADIO`,
   ];
 
+  if (typeof node.hangtime === 'number' && Number.isFinite(node.hangtime)) {
+    lines.push(`hangtime = ${Math.max(0, Math.min(60000, Math.round(node.hangtime)))}`);
+  } else {
+    lines.push(`; hangtime = 100`);
+  }
+
+  if (typeof node.althangtime === 'number' && Number.isFinite(node.althangtime)) {
+    lines.push(`althangtime = ${Math.max(0, Math.min(60000, Math.round(node.althangtime)))}`);
+  } else {
+    lines.push(`; althangtime = 100`);
+  }
+
   if (node.startupMacro.trim().length > 0) {
     lines.push(`startup_macro = ${node.startupMacro.trim()}`);
   } else {
@@ -2604,6 +2653,17 @@ export const allstarlink3Plugin: PluginManifest = {
           return;
         }
 
+        const hangtimeParsed = parseHangtimeInput(body.hangtime, 'hangtime');
+        if (!hangtimeParsed.ok) {
+          res.status(400).json({ error: hangtimeParsed.error });
+          return;
+        }
+        const altHangtimeParsed = parseHangtimeInput(body.althangtime, 'althangtime');
+        if (!altHangtimeParsed.ok) {
+          res.status(400).json({ error: altHangtimeParsed.error });
+          return;
+        }
+
         const channelDriver = normalizeDriver(body.channelDriver);
         const defaultDuplex: Asl3NodeEntry['duplexMode'] = channelDriver === 'USRP' ? 0 : 1;
         const duplexMode =
@@ -2649,6 +2709,8 @@ export const allstarlink3Plugin: PluginManifest = {
           telemetryMode,
           allowConnections: body.allowConnections !== false,
           startupMacro: startupMacro.toUpperCase(),
+          hangtime: hangtimeParsed.value,
+          althangtime: altHangtimeParsed.value,
           usrpPort: existingNode ? existingNode.usrpPort : null,
           simpleUsb,
           registrationPassword: kind === 'public' ? candidatePassword : undefined,
@@ -2686,6 +2748,10 @@ export const allstarlink3Plugin: PluginManifest = {
           'INFO',
           `${existingIdx >= 0 ? 'Updated' : 'Added'} ${nextEntry.nodeType} node ${nodeNumber} (driver=${channelDriver}${
             channelDriver === 'SimpleUSB' ? `, preset=${simpleUsb.preset}, devstr=${simpleUsb.devstr || 'unset'}` : ''
+          }${nextEntry.hangtime !== null && nextEntry.hangtime !== undefined ? `, hangtime=${nextEntry.hangtime}` : ''}${
+            nextEntry.althangtime !== null && nextEntry.althangtime !== undefined
+              ? `, althangtime=${nextEntry.althangtime}`
+              : ''
           }${nextEntry.startupMacro ? `, startup_macro=${nextEntry.startupMacro}` : ''}${
             kind === 'public' ? ', register.allstarlink.org=VERIFIED' : ''
           }).`
